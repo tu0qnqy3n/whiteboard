@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="Whiteboard logo">
+  <defs>
+    <linearGradient id="board" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#4a4b4f"/>
+      <stop offset="1" stop-color="#27282b"/>
+    </linearGradient>
+  </defs>
+  <!-- The board -->
+  <rect x="20" y="20" width="472" height="472" rx="108" fill="url(#board)"/>
+  <rect x="23" y="23" width="466" height="466" rx="105" fill="none" stroke="#fff" stroke-opacity=".16" stroke-width="6"/>
+  <!-- A text -->
+  <g stroke="#f2f2f3" stroke-width="26" stroke-linecap="round">
+    <path d="M115 125h124M115 177h78"/>
+  </g>
+  <!-- A picture -->
+  <rect x="302" y="96" width="110" height="110" rx="24" fill="#6ea8fe"/>
+  <!-- The object that was just added, circled with a pen -->
+  <rect x="172" y="304" width="168" height="76" rx="22" fill="#f2f2f3"/>
+  <path d="M322 250C214 232 98 268 98 346C98 406 178 432 262 428C348 424 416 394 414 338C412 282 316 252 208 272"
+        fill="none" stroke="#ff8f8f" stroke-width="18" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
