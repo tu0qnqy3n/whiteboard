@@ -1735,7 +1735,7 @@ impl Board {
         self.drop_item(window, cx);
     }
 
-    fn mouse_pressed(&mut self, cx: &App) {
+    fn mouse_pressed(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut App) {
         self.stop_glide();
         self.forced = None;
         self.highlight = if self.editing {
@@ -1743,6 +1743,16 @@ impl Board {
         } else {
             0..0
         };
+        let at = Rect::new(event.position.x.into(), event.position.y.into(), 0.0, 0.0);
+        let on_text = self
+            .selected_item()
+            .is_some_and(|item| self.rect_on_screen(item).contains(&at));
+        if event.button == MouseButton::Right && on_text && !self.highlight.is_empty() {
+            // Keeps the press from the editor and from the object, which have menus of their own.
+            window.prevent_default();
+            cx.stop_propagation();
+            self.forced = Some(self.highlight.clone());
+        }
     }
 
     /// A force click on highlighted text will open its menu.
@@ -2546,7 +2556,9 @@ impl Render for Board {
                     board.transform(*transform, window, cx)
                 }),
             )
-            .capture_any_mouse_down(cx.listener(|board, _, _, cx| board.mouse_pressed(cx)))
+            .capture_any_mouse_down(
+                cx.listener(|board, event, window, cx| board.mouse_pressed(event, window, cx)),
+            )
             .capture_mouse_pressure(cx.listener(|board, event, _, cx| board.force_click(event, cx)))
             .capture_any_mouse_up(cx.listener(|board, event: &MouseUpEvent, window, cx| {
                 board.open_forced_menu(event.position, window, cx)
@@ -2591,7 +2603,8 @@ impl Render for Board {
                 cx.listener(|board, _: &MouseUpEvent, window, cx| board.mouse_up(window, cx)),
             )
             .on_scroll(cx.listener(|board, event, _, cx| board.scroll(event, cx)))
-            .on_pinch(cx.listener(|board, event: &PinchEvent, _, cx| {
+            // Not `on_pinch`: it ignores the gesture after a key press until the pointer moves.
+            .capture_pinch(cx.listener(|board, event: &PinchEvent, _, cx| {
                 let anchor = (event.position.x.into(), event.position.y.into());
                 board.zoom(anchor, 1.0 + event.delta, cx);
             }))
@@ -3139,6 +3152,48 @@ mod tests {
         let text = rich(&board, 1, cx);
         assert_eq!(text.text, "ONE two");
         assert!(text.has(0..3, Transform::Bold));
+    }
+
+    #[gpui_kit::test]
+    fn right_clicking_highlighted_text_keeps_the_edit(cx: &mut TestAppContext) {
+        let (_folder, board, cx) = board(&[("one two", 100.0, 100.0)], cx);
+        click(110.0, 110.0, cx);
+        cx.simulate_keystrokes("enter");
+        board.update(cx, |board, cx| {
+            board
+                .editor
+                .update(cx, |editor, cx| editor.set_selected_range(0..3, cx))
+        });
+        cx.run_until_parked();
+
+        let spot = point(px(115.0), px(115.0));
+        cx.simulate_mouse_move(spot, None, Modifiers::none());
+        cx.simulate_mouse_down(spot, MouseButton::Right, Modifiers::none());
+        // A real menu cannot open in a test, so the release must find nothing to open.
+        let (editing, highlight, forced) = board.update(cx, |board, cx| {
+            let highlight = board.editor.read(cx).selected_range();
+            (board.editing, highlight, board.forced.take())
+        });
+        assert!(editing);
+        assert_eq!(highlight, 0..3);
+        assert_eq!(forced, Some(0..3));
+        cx.simulate_mouse_up(spot, MouseButton::Right, Modifiers::none());
+    }
+
+    #[gpui_kit::test]
+    fn pinching_zooms_right_after_a_key_press(cx: &mut TestAppContext) {
+        let (_folder, board, cx) = board(&[("one", 100.0, 100.0)], cx);
+        cx.simulate_mouse_move(point(px(300.0), px(300.0)), None, Modifiers::none());
+        cx.simulate_keystrokes("escape");
+        let before = board.read_with(cx, |board, _| board.document.camera.zoom);
+        cx.simulate_event(PinchEvent {
+            position: point(px(300.0), px(300.0)),
+            delta: 0.5,
+            modifiers: Modifiers::none(),
+            phase: gpui_kit::TouchPhase::Moved,
+        });
+        let after = board.read_with(cx, |board, _| board.document.camera.zoom);
+        assert!((after / before - 1.5).abs() < 0.01, "{before} to {after}");
     }
 
     #[gpui_kit::test]

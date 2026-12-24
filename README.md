@@ -70,7 +70,7 @@ Markdown is formatted as soon as you type its closing marker. `⌘Z` brings the 
 
 Start a line with `- ` or `* ` for a bullet list, or `1. ` for a numbered one. `Return` adds the next item, and `Return` on an empty item ends the list.
 
-To change the style, list or capitals of a part of the text, highlight it and force click it.
+To change the style, list or capitals of a part of the text, highlight it, then right-click or force click it.
 
 ### Mouse and trackpad
 
@@ -85,7 +85,7 @@ To change the style, list or capitals of a part of the text, highlight it and fo
 | Double-click an empty spot | Write a new text |
 | Double-click an object | Edit a text, or preview a file, also inside a group |
 | `⌘`-click a link | Open it |
-| Right-click | Open the menu for the object or the board |
+| Right-click | Open the menu for the highlighted text, the object or the board |
 | Two-finger scroll | Move around the board |
 | Pinch, or `⌘` and scroll | Zoom |
 | Two-finger double tap | Zoom in on the object under the pointer, or show all objects if it is already enlarged (needs **System Settings → Trackpad → Smart zoom**) |
