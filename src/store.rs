@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     geometry::{Camera, Rect},
+    groups,
     richtext::{RichText, Span},
 };
 
@@ -42,6 +43,12 @@ pub struct Item {
     pub rect: Rect,
     /// Seconds since the Unix epoch.
     pub added_at: u64,
+    /// The size the user gave a text. It wraps at that width, and grows if it needs more height.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<(f32, f32)>,
+    /// Objects with the same number act as one object.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<u64>,
 }
 
 impl Item {
@@ -126,6 +133,11 @@ impl Store {
         self.folder(folder).join("thumbnail.png")
     }
 
+    /// A sharper thumbnail, there only for objects that were enlarged.
+    pub fn large_thumbnail(&self, folder: &str) -> PathBuf {
+        self.folder(folder).join("large.png")
+    }
+
     /// Loads the board. An unreadable one is set aside with its files, never overwritten.
     pub fn load(&self) -> Result<Document> {
         let path = self.document_path();
@@ -147,6 +159,7 @@ impl Store {
                         RichText::repair(text, spans);
                     }
                 }
+                groups::dissolve_small(&mut document.items);
                 self.remove_unused_files(&document);
                 Ok(document)
             }
@@ -309,7 +322,19 @@ mod tests {
             },
             rect: Rect::new(0.0, 0.0, 10.0, 10.0),
             added_at: 5,
+            size: None,
+            group: None,
         }
+    }
+
+    #[test]
+    fn old_boards_still_load() {
+        let (_dir, store) = store();
+        let old = r#"{"items": [{"id": 1, "type": "text", "text": "a", "added_at": 1,
+            "rect": {"x": 0, "y": 0, "w": 9, "h": 9}}]}"#;
+        fs::write(store.document_path(), old).unwrap();
+        let items = store.load().unwrap().items;
+        assert_eq!((items[0].size, items[0].group), (None, None));
     }
 
     #[test]
@@ -338,6 +363,8 @@ mod tests {
             },
             rect: Rect::new(1.0, 2.0, 3.0, 4.0),
             added_at: 9,
+            size: Some((3.0, 0.0)),
+            group: None,
         });
         document.settings.opacity = 40;
         document.settings.blur = false;
@@ -382,6 +409,8 @@ mod tests {
             },
             rect: Rect::new(0.0, 0.0, 10.0, 10.0),
             added_at: 5,
+            size: None,
+            group: None,
         };
         let items = vec![text(1, ""), text(2, " \n"), text(3, "a")];
         store

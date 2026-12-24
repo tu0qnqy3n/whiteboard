@@ -2,6 +2,8 @@
 
 mod board;
 mod geometry;
+mod groups;
+mod history;
 mod native;
 mod richtext;
 mod sketch;
@@ -95,7 +97,8 @@ fn start(cx: &mut App) -> Result<()> {
 
     let options = window_options(&document, cx);
     let window = gpui_kit::open_window(options, cx, move |window, cx| {
-        let board = cx.new(|cx| Board::new(store, document, target, window, cx));
+        let on_settings = move |settings| target.update_settings(settings);
+        let board = cx.new(|cx| Board::new(store, document, on_settings, window, cx));
         board.update(cx, |board, cx| {
             if let Err(error) = &shortcut {
                 board.show_notice(format!("The ⌃⌘V shortcut is not available: {error:#}"), cx);

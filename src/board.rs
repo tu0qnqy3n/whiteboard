@@ -2,6 +2,7 @@
 
 use std::{
     collections::HashMap,
+    ops::Range,
     path::PathBuf,
     time::{Duration, Instant},
 };
@@ -15,21 +16,24 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    App, Context, CursorStyle, Entity, FocusHandle, FontStyle, FontWeight, HighlightStyle,
-    Keystroke, LineCap, LineJoin, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    PathBuilder, PathStyle, PinchEvent, Pixels, Point, Rgba, ScrollEvent, SharedString,
-    StrikethroughStyle, StrokeOptions, StyledText, Subscription, Task, TextRun, TextStyle,
-    UnderlineStyle, Window, WindowBackgroundAppearance, WrappedLine, actions, canvas, div, img,
-    point, px, rgb, rgba, svg,
+    Action, App, Bounds, Context, CursorStyle, Entity, FocusHandle, FontStyle, FontWeight,
+    HighlightStyle, ImageSource, ImgResourceLoader, Keystroke, LineCap, LineJoin, Modifiers,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MousePressureEvent, MouseUpEvent, ObjectFit,
+    PathBuilder, PathStyle, PinchEvent, Pixels, Point, PressureStage, Resource, Rgba, ScrollEvent,
+    SharedString, StrikethroughStyle, StrokeOptions, StyledText, Subscription, Task, TextRun,
+    TextStyle, UnderlineStyle, Window, WindowBackgroundAppearance, WrappedLine, actions, canvas,
+    div, fill, img, point, px, rgb, rgba, size, svg,
 };
-use objc2::rc::Retained;
 
 use crate::{
     geometry::{
-        self, Camera, GAP, Rect, nearest_free, nearest_free_shift, place_at_center, place_below,
+        self, Camera, Edges, GAP, Rect, nearest_free, nearest_free_shift, place_at_center,
+        place_below,
     },
-    native::{self, Content, Event, Target},
-    richtext::{RichText, Span, Style},
+    groups::{self, Unit, unit_of, units},
+    history::{History, Step},
+    native::{self, Content, Event},
+    richtext::{Change, RichText, Span, Style, Transform, is_web_link},
     sketch,
     store::{Document, Item, Kind, Settings, Store, now},
 };
@@ -42,11 +46,18 @@ actions!(
         EditItem,
         RevealItem,
         DeleteItem,
+        GroupItems,
+        UngroupItems,
         PasteHere,
         FitAll,
         Arrange
     ]
 );
+
+/// Changes the highlighted text.
+#[derive(Clone, PartialEq, Action)]
+#[action(namespace = whiteboard, no_json)]
+struct Format(Transform);
 
 const FONT_SIZE: f32 = 14.0;
 const LINE_HEIGHT: f32 = 20.0;
@@ -55,12 +66,29 @@ const TEXT_PADDING: (f32, f32) = (8.0, 6.0);
 /// Room for the caret, and for rounding when the board is zoomed.
 const TEXT_SLACK: f32 = 6.0;
 const MIN_TEXT_WIDTH: f32 = 24.0;
+const CODE_FONT: &str = "Menlo";
 const HIDDEN_EDITOR_OFFSET: f32 = 100_000.0;
 const THUMBNAIL: (f32, f32) = (220.0, 160.0);
+/// Longest side of the picture used once an object is enlarged. Quick Look fails for a square
+/// picture of about 1000 (2000 pixels).
+const LARGE_THUMBNAIL: f32 = 800.0;
 const MIN_FILE_WIDTH: f32 = 96.0;
+/// The narrowest a file can be made by hand.
+const MIN_RESIZED_FILE: f32 = 48.0;
 const CAPTION_HEIGHT: f32 = 22.0;
 const TOP_STRIP: f32 = 28.0;
 const MARGIN: f32 = 40.0;
+/// How far the frame of a group reaches around its objects.
+const GROUP_MARGIN: f32 = 6.0;
+/// The width of the border that can be dragged to resize an object, and how much of it is outside.
+const HANDLE: (f32, f32) = (8.0, 6.0);
+const CORNER: f32 = 8.0;
+/// The largest size of the minimap. It is smaller in a narrow window.
+const MAP_SIZE: (f32, f32) = (160.0, 110.0);
+/// While the pointer is elsewhere.
+const MAP_OPACITY: f32 = 0.1;
+const MAP_MARGIN: f32 = 12.0;
+const MAP_PADDING: f32 = 6.0;
 const UNDO_LIMIT: usize = 100;
 /// How far the mouse moves before a press becomes a drag.
 const DRAG_THRESHOLD: f32 = 4.0;
@@ -93,6 +121,23 @@ struct Drag {
     /// Every object that moves along, and where it was.
     origins: Vec<(u64, Rect)>,
     moved: bool,
+    /// Set when the drag resizes the object instead of moving it.
+    resize: Option<Resize>,
+}
+
+#[derive(Clone, Copy)]
+struct Resize {
+    edges: Edges,
+    /// The `Item::size` from before.
+    size: Option<(f32, f32)>,
+}
+
+/// A press on the minimap, which may become a drag.
+struct MapDrag {
+    /// The map as it was at the press. It must not change under the pointer.
+    map: Camera,
+    start: Point<Pixels>,
+    moved: bool,
 }
 
 impl Drag {
@@ -109,6 +154,8 @@ struct Marquee {
     from: Point<Pixels>,
     to: Point<Pixels>,
     moved: bool,
+    /// The objects that were selected before, and stay so.
+    base: Vec<u64>,
 }
 
 /// The board sliding to `Document::camera`, like a trackpad swipe coming to rest.
@@ -140,21 +187,29 @@ pub struct Board {
     /// How far the glide is, from 0 to 1.
     progress: f32,
     fresh: Vec<Fresh>,
-    target: Retained<Target>,
+    on_settings: Box<dyn Fn(Settings)>,
     focus: FocusHandle,
     /// Edits the selected text, or takes the first key of a new one. It always has the focus,
     /// so that key goes through the input method like any other.
     editor: Entity<TextareaState>,
     selected: Option<u64>,
     /// Objects selected together. Empty while there is a `selected` one.
-    group: Vec<u64>,
+    picked: Vec<u64>,
+    map_drag: Option<MapDrag>,
     marquee: Option<Marquee>,
     editing: bool,
     before_edit: Option<Vec<Item>>,
-    /// The formatted states of the text during this edit.
-    looks: Vec<RichText>,
-    /// The last key was the editor's undo or redo, so its change may bring back a look.
-    history_key: bool,
+    history: History,
+    /// Folders of enlarged files, and whether their large thumbnail is ready.
+    large: HashMap<String, bool>,
+    /// What was highlighted when the mouse button went down, which clears it in the editor.
+    highlight: Range<usize>,
+    /// The highlighted text that was force clicked. Its menu opens when the button is released.
+    forced: Option<Range<usize>>,
+    /// Set if the last key was undo or redo, so the editor's change brings back an old state.
+    history_key: Option<Step>,
+    /// The input method was in the middle of a word at the last change.
+    composing: bool,
     hovered: Option<u64>,
     drag: Option<Drag>,
     undo: Vec<Vec<Item>>,
@@ -175,7 +230,7 @@ impl Board {
     pub fn new(
         store: Store,
         document: Document,
-        target: Retained<Target>,
+        on_settings: impl Fn(Settings) + 'static,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -199,23 +254,28 @@ impl Board {
             // Objects added in the meantime are highlighted now.
             cx.observe_window_activation(window, |_, _, cx| cx.notify()),
         ];
-        Self {
+        let mut board = Self {
             store,
             shown: document.camera,
             glide: None,
             progress: 1.0,
             fresh: Vec::new(),
             document,
-            target,
+            on_settings: Box::new(on_settings),
             focus,
             editor,
             selected: None,
-            group: Vec::new(),
+            picked: Vec::new(),
+            map_drag: None,
             marquee: None,
             editing: false,
             before_edit: None,
-            looks: Vec::new(),
-            history_key: false,
+            history: History::default(),
+            large: HashMap::new(),
+            highlight: 0..0,
+            forced: None,
+            history_key: None,
+            composing: false,
             hovered: None,
             drag: None,
             undo: Vec::new(),
@@ -227,7 +287,9 @@ impl Board {
             notice_task: None,
             save_task: None,
             _subscriptions: subscriptions,
-        }
+        };
+        board.load_large_thumbnails(cx);
+        board
     }
 
     // MARK: State
@@ -244,13 +306,43 @@ impl Board {
         self.item(self.selected?)
     }
 
-    fn rects_except(&self, id: Option<u64>) -> Vec<Rect> {
-        self.document
-            .items
-            .iter()
-            .filter(|item| Some(item.id) != id)
-            .map(|item| item.rect)
+    /// The space taken by all units but those of the given objects.
+    fn taken_except(&self, ids: &[u64]) -> Vec<Rect> {
+        units(&self.document.items)
+            .into_iter()
+            .filter(|unit| !unit.ids.iter().any(|id| ids.contains(id)))
+            .map(|unit| unit.rect)
             .collect()
+    }
+
+    /// Frees an object that has grown from its neighbours. Its group moves as a whole.
+    fn settle(&mut self, id: u64) {
+        let Some(unit) = unit_of(&self.document.items, id) else {
+            return;
+        };
+        let items = self.document.items.iter();
+        let fellows: Vec<Rect> = items
+            .filter(|item| item.id != id && unit.ids.contains(&item.id))
+            .map(|item| item.rect)
+            .collect();
+        if let Some(item) = self.item_mut(id) {
+            item.rect = nearest_free(item.rect, &fellows);
+        }
+        self.settle_unit(id);
+    }
+
+    /// Moves the unit of an object to the closest free spot.
+    fn settle_unit(&mut self, id: u64) {
+        let Some(Unit { ids, rect, .. }) = unit_of(&self.document.items, id) else {
+            return;
+        };
+        let free = nearest_free(rect, &self.taken_except(&ids));
+        let (dx, dy) = (free.x - rect.x, free.y - rect.y);
+        for item in &mut self.document.items {
+            if ids.contains(&item.id) {
+                item.rect = item.rect.at(item.rect.x + dx, item.rect.y + dy);
+            }
+        }
     }
 
     fn file_path(&self, item: &Item) -> Option<PathBuf> {
@@ -270,11 +362,10 @@ impl Board {
 
     /// The objects as they were before the edit or drag in progress.
     fn settled_items(&self) -> Vec<Item> {
-        let mut items = self
-            .before_edit
-            .as_ref()
-            .unwrap_or(&self.document.items)
-            .clone();
+        if let Some(before) = &self.before_edit {
+            return before.clone();
+        }
+        let mut items = self.document.items.clone();
         if let Some(drag) = &self.drag {
             restore(&mut items, drag);
         }
@@ -303,7 +394,59 @@ impl Board {
 
     fn changed(&mut self, cx: &mut Context<Self>) {
         self.schedule_save(cx);
+        self.load_large_thumbnails(cx);
         cx.notify();
+    }
+
+    /// Gets sharper pictures for the files that were enlarged.
+    fn load_large_thumbnails(&mut self, cx: &mut Context<Self>) {
+        // The size is not settled yet.
+        if self.drag.is_some() {
+            return;
+        }
+        for item in &self.document.items {
+            let Kind::File {
+                folder,
+                name,
+                thumbnail: true,
+            } = &item.kind
+            else {
+                continue;
+            };
+            let enlarged =
+                item.rect.w > THUMBNAIL.0 + 1.0 || item.rect.h - CAPTION_HEIGHT > THUMBNAIL.1 + 1.0;
+            if !enlarged || self.large.contains_key(folder) {
+                continue;
+            }
+            self.large.insert(folder.clone(), false);
+            let (store, folder, name) = (self.store.clone(), folder.clone(), name.clone());
+            cx.spawn(async move |board, cx| {
+                match write_large_thumbnail(&store, &folder, &name).await {
+                    // The board is gone only when the app is quitting.
+                    Ok(()) => {
+                        let _ = board.update(cx, |board, cx| {
+                            board.large.insert(folder, true);
+                            cx.notify();
+                        });
+                    }
+                    // The small one is still shown.
+                    Err(error) => eprintln!("whiteboard: no large thumbnail for {name}: {error:#}"),
+                }
+            })
+            .detach();
+        }
+    }
+
+    /// The sharpest picture of a file that is loaded.
+    fn picture(&self, folder: &str, window: &mut Window, cx: &mut App) -> ImageSource {
+        if self.large.get(folder) == Some(&true) {
+            let large = Resource::Path(self.store.large_thumbnail(folder).into());
+            // Draws the window again when it is loaded.
+            if let Some(Ok(image)) = window.use_asset::<ImgResourceLoader>(&large, cx) {
+                return image.into();
+            }
+        }
+        self.store.thumbnail(folder).into()
     }
 
     fn schedule_save(&mut self, cx: &mut Context<Self>) {
@@ -359,6 +502,7 @@ impl Board {
             Event::SendClipboard => self.add(native::clipboard(), Placement::Below, window, cx),
             Event::FitAll => self.fit(window, cx),
             Event::Arrange => self.arrange(window, cx),
+            Event::DoubleTap(at) => self.focus_on(at, window, cx),
             Event::ToggleWindow => {
                 self.with_window(window, cx, move |w| native::toggle(w, settings.pinned));
             }
@@ -422,7 +566,7 @@ impl Board {
     }
 
     fn settings_changed(&mut self, cx: &mut Context<Self>) {
-        self.target.update_settings(self.document.settings);
+        (self.on_settings)(self.document.settings);
         self.changed(cx);
     }
 
@@ -542,7 +686,7 @@ impl Board {
             match content {
                 Content::Text(text) => {
                     let RichText { text, spans } = text.trimmed();
-                    let size = measure(&text, &spans, window, cx);
+                    let size = measure(&text, &spans, TEXT_WIDTH, window, cx);
                     self.insert(
                         Imported {
                             kind: Kind::Text { text, spans },
@@ -603,20 +747,18 @@ impl Board {
         let area = free_area(viewport);
         let view = self.document.camera.view(area);
         let before = self.settled_items();
-        let mut others = self.rects_except(None);
+        let mut others = self.taken_except(&[]);
         // Undoing the edit or drag in progress must not put an object on top of this one.
-        others.extend(before.iter().map(|item| item.rect));
+        others.extend(units(&before).iter().map(|unit| unit.rect));
         let center = self
             .document
             .camera
             .to_board((viewport.0 / 2.0, (viewport.1 + TOP_STRIP) / 2.0));
         // Ids only grow, so the highest one is the object added last.
-        let last = self
-            .document
-            .items
-            .iter()
-            .max_by_key(|item| item.id)
-            .map(|item| item.rect);
+        let last = units(&self.document.items)
+            .into_iter()
+            .max_by_key(|unit| unit.ids.iter().max().copied())
+            .map(|unit| unit.rect);
         let rect = match (placement, last) {
             (Placement::At(position), _) => {
                 let position = self.document.camera.to_board(position);
@@ -632,6 +774,8 @@ impl Board {
             kind,
             rect,
             added_at: now(),
+            size: None,
+            group: None,
         };
         if let Some(before) = &mut self.before_edit {
             // Undoing the edit in progress must not take this object away.
@@ -694,7 +838,6 @@ impl Board {
         let Some(mut edited) = self.item(id).and_then(rich_text) else {
             return;
         };
-        self.remember_look(&edited);
         if formatted {
             edited.insert(range, &text);
         } else {
@@ -702,6 +845,7 @@ impl Board {
             edited.edit(value.clone());
         }
         if edited.text == value {
+            self.history.record(edited.clone(), false);
             self.set_text(id, edited, window, cx);
         }
     }
@@ -710,7 +854,7 @@ impl Board {
 
     fn select(&mut self, id: Option<u64>, window: &mut Window, cx: &mut Context<Self>) {
         self.finish_edit(window, cx);
-        self.group.clear();
+        self.picked.clear();
         self.marquee = None;
         self.selected = id.filter(|id| self.item(*id).is_some());
         match self.selected_item().map(|item| item.kind.clone()) {
@@ -745,14 +889,46 @@ impl Board {
             return self.select(Some(id), window, cx);
         }
         self.select(None, window, cx);
-        self.group = ids;
+        self.picked = ids;
+    }
+
+    /// The selected objects, with all of the group of a single one.
+    fn selected_units(&self) -> Vec<u64> {
+        match self.selected {
+            Some(id) => unit_of(&self.document.items, id).map_or(Vec::new(), |unit| unit.ids),
+            None => self.picked.clone(),
+        }
+    }
+
+    /// Adds an object, with its group, to the selected ones, or takes it out.
+    fn toggle(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        self.finish_edit(window, cx);
+        let Some(unit) = unit_of(&self.document.items, id) else {
+            return;
+        };
+        let mut ids = self.selected_units();
+        if ids.contains(&id) {
+            ids.retain(|id| !unit.ids.contains(id));
+        } else {
+            ids.extend(unit.ids);
+        }
+        self.select_all(ids, window, cx);
+    }
+
+    /// Selects an object, or all of the group it is in.
+    fn select_unit(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(unit) = unit_of(&self.document.items, id) {
+            self.select_all(unit.ids, window, cx);
+        }
     }
 
     fn begin_edit(&mut self, caret: Option<usize>, cx: &mut Context<Self>) {
         if !self.editing {
+            self.before_edit = Some(self.settled_items());
             self.editing = true;
-            self.before_edit = Some(self.document.items.clone());
-            self.looks.clear();
+            if let Some(text) = self.selected_item().and_then(rich_text) {
+                self.history.start(text);
+            }
         }
         if let Some(caret) = caret {
             self.editor
@@ -767,22 +943,126 @@ impl Board {
             let editor = self.editor.read(cx);
             (editor.value().to_string(), editor.is_composing())
         };
+        let composed = std::mem::replace(&mut self.composing, composing) && !composing;
         let selected = self.selected_item();
         let Some((id, mut text)) = selected.and_then(|item| Some((item.id, rich_text(item)?)))
         else {
             return self.typed(value, composing, window, cx);
         };
         if text.text == value && !composing {
+            if composed {
+                self.history.close();
+                self.format_typed(id, &text, window, cx);
+            }
             return;
         }
+        let typed = value.len() > text.text.len() && !composing && self.history_key.is_none();
         self.begin_edit(None, cx);
-        self.remember_look(&text);
-        let mut looks = self.looks.iter();
-        match looks.rfind(|look| self.history_key && look.text == value) {
-            Some(look) => text = look.clone(),
-            None => text.edit(value),
+        match self.history_key {
+            Some(step) => match self.history.follow(step, &value) {
+                Some(look) => text = look,
+                None => {
+                    text.edit(value);
+                    self.history.start(text.clone());
+                }
+            },
+            None => {
+                text.edit(value);
+                self.history.record(text.clone(), composing);
+            }
         }
-        self.set_text(id, text, window, cx);
+        if !(typed && self.format_typed(id, &text, window, cx)) {
+            self.set_text(id, text, window, cx);
+        }
+    }
+
+    /// Formats the Markdown whose last marker was just typed, or carries on a list. Returns
+    /// false if there is neither.
+    fn format_typed(
+        &mut self,
+        id: u64,
+        text: &RichText,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let caret = self.editor.read(cx).selected_range();
+        if !caret.is_empty() {
+            return false;
+        }
+        let markdown = text.markdown_before(caret.end).map(|(range, new)| {
+            let end = range.start + new.text.len();
+            Change {
+                range,
+                new,
+                selection: end..end,
+            }
+        });
+        let Some(change) = markdown.or_else(|| text.list_before(caret.end)) else {
+            return false;
+        };
+        self.apply(id, text, change, window, cx);
+        true
+    }
+
+    /// Changes a part of the text that is being edited, as one step for undo.
+    fn apply(
+        &mut self,
+        id: u64,
+        text: &RichText,
+        change: Change,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Change {
+            range,
+            new,
+            selection,
+        } = change;
+        let mut changed = text.clone();
+        changed.insert(range.clone(), &new);
+        if changed.text == text.text {
+            self.history.record_restyled(changed.clone());
+        } else {
+            self.history.record(changed.clone(), false);
+            // One step for the editor's undo, unlike setting its whole text.
+            self.editor.update(cx, |editor, cx| {
+                editor.set_selected_range(range, cx);
+                editor.replace(new.text, window, cx);
+            });
+        }
+        self.set_text(id, changed, window, cx);
+        self.editor
+            .update(cx, |editor, cx| editor.set_selected_range(selection, cx));
+    }
+
+    /// Changes the highlighted text.
+    fn transform(&mut self, transform: Transform, window: &mut Window, cx: &mut Context<Self>) {
+        let range = self.editor.read(cx).selected_range();
+        if !self.editing || range.is_empty() {
+            return;
+        }
+        let Some((id, text)) = self
+            .selected_item()
+            .and_then(|item| Some((item.id, rich_text(item)?)))
+        else {
+            return;
+        };
+        if let Some(change) = text.transform(range, transform) {
+            self.apply(id, &text, change, window, cx);
+        }
+    }
+
+    /// Undoes or redoes a change of only the formatting. Returns false if the next step is the
+    /// editor's.
+    fn step_format(&mut self, step: Step, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(id) = self.selected else {
+            return false;
+        };
+        if let Some(text) = self.history.restyle(step) {
+            self.set_text(id, text, window, cx);
+            return true;
+        }
+        step == Step::Redo && self.history.ends_restyled()
     }
 
     /// Starts a new text with what was typed while no text was selected.
@@ -805,20 +1085,21 @@ impl Board {
         }
         self.cancel_drag();
         self.marquee = None;
-        self.group.clear();
+        self.picked.clear();
         let before = self.document.items.clone();
         let viewport = viewport(window);
         let area = free_area(viewport);
         let mut camera = self.document.camera;
         let center = camera.to_board((viewport.0 / 2.0, (viewport.1 + TOP_STRIP) / 2.0));
-        let size = measure(&value, &[], window, cx);
-        let rect = place_at_center(center, size, &self.rects_except(None));
+        let size = measure(&value, &[], TEXT_WIDTH, window, cx);
+        let rect = place_at_center(center, size, &self.taken_except(&[]));
         let id = self.push_text(rect);
         // Not through `select`: setting the editor's text would end the input method's word.
         self.selected = Some(id);
         self.editing = true;
         self.before_edit = Some(before);
-        self.looks.clear();
+        self.history.start(RichText::plain(""));
+        self.history.record(RichText::plain(&value), composing);
         self.set_text(id, RichText::plain(&value), window, cx);
         if !camera.view(area).contains(&rect) {
             camera.center_on(rect, area);
@@ -837,18 +1118,10 @@ impl Board {
             },
             rect,
             added_at: now(),
+            size: None,
+            group: None,
         });
         id
-    }
-
-    /// The editor's undo knows only the text, so the formatting it had is kept here.
-    fn remember_look(&mut self, text: &RichText) {
-        if !text.spans.is_empty() && !self.looks.contains(text) {
-            self.looks.push(text.clone());
-            if self.looks.len() > UNDO_LIMIT {
-                self.looks.remove(0);
-            }
-        }
     }
 
     fn set_text(
@@ -858,7 +1131,8 @@ impl Board {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let size = measure(&text, &spans, window, cx);
+        let wanted = self.item(id).and_then(|item| item.size);
+        let size = text_size(&text, &spans, wanted, window, cx);
         self.editor.update(cx, |editor, cx| {
             editor.set_decorations(decorations(&spans), cx)
         });
@@ -869,12 +1143,12 @@ impl Board {
         self.changed(cx);
     }
 
-    /// Drops the blank lines and spaces left around a typed text.
+    /// Drops the empty list items, blank lines and spaces left around a typed text.
     fn trim(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         let Some(text) = self.item(id).and_then(rich_text) else {
             return;
         };
-        let trimmed = text.clone().trimmed();
+        let trimmed = text.clone().without_empty_items().trimmed();
         if trimmed == text {
             return;
         }
@@ -892,15 +1166,14 @@ impl Board {
         let before = self.before_edit.take().unwrap_or_default();
         let Some(id) = self.selected else { return };
         self.trim(id, window, cx);
-        let others = self.rects_except(Some(id));
-        if let Some(item) = self.item_mut(id) {
-            if matches!(&item.kind, Kind::Text { text, .. } if text.trim().is_empty()) {
-                self.document.items.retain(|item| item.id != id);
-                self.selected = None;
-            } else {
-                // The text may have grown into a neighbour.
-                item.rect = nearest_free(item.rect, &others);
-            }
+        let text = self.item(id).and_then(rich_text);
+        if text.is_some_and(|text| text.text.trim().is_empty()) {
+            self.document.items.retain(|item| item.id != id);
+            groups::dissolve_small(&mut self.document.items);
+            self.selected = None;
+        } else if before != self.document.items {
+            // The text may have grown into a neighbour.
+            self.settle(id);
         }
         if before != self.document.items {
             self.checkpoint(before);
@@ -915,13 +1188,13 @@ impl Board {
         self.finish_edit(window, cx);
         let before = self.document.items.clone();
         let (x, y) = self.document.camera.to_board((at.x.into(), at.y.into()));
-        let (w, h) = measure("", &[], window, cx);
-        let rect = nearest_free(Rect::new(x, y - h / 2.0, w, h), &self.rects_except(None));
+        let (w, h) = measure("", &[], TEXT_WIDTH, window, cx);
+        let rect = nearest_free(Rect::new(x, y - h / 2.0, w, h), &self.taken_except(&[]));
         let id = self.push_text(rect);
         self.select(Some(id), window, cx);
         self.editing = true;
         self.before_edit = Some(before);
-        self.looks.clear();
+        self.history.start(RichText::plain(""));
         self.changed(cx);
     }
 
@@ -929,8 +1202,8 @@ impl Board {
 
     /// Returns false when nothing was copied.
     fn copy(&mut self, cx: &mut Context<Self>) -> bool {
-        if !self.group.is_empty() {
-            self.show_notice("Only one object can be copied at a time".into(), cx);
+        if !self.picked.is_empty() {
+            self.show_notice("Copying works on one text or file at a time".into(), cx);
             return false;
         }
         let Some(item) = self.selected_item() else {
@@ -962,14 +1235,47 @@ impl Board {
     fn delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.finish_edit(window, cx);
         self.cancel_drag();
-        let mut ids = std::mem::take(&mut self.group);
+        let mut ids = std::mem::take(&mut self.picked);
         ids.extend(self.selected);
         if ids.is_empty() {
             return;
         }
         self.checkpoint(self.document.items.clone());
         self.document.items.retain(|item| !ids.contains(&item.id));
+        groups::dissolve_small(&mut self.document.items);
         self.select(None, window, cx);
+        self.changed(cx);
+    }
+
+    /// Makes the selected objects act as one.
+    fn join(&mut self, cx: &mut Context<Self>) {
+        self.cancel_drag();
+        let before = self.document.items.clone();
+        let ids = self.picked.clone();
+        if !groups::join(&mut self.document.items, &ids) {
+            return self.show_notice("Select two or more objects to group them".into(), cx);
+        }
+        // An object that is not in the group may be between those that are.
+        self.settle_unit(ids[0]);
+        let moved = before
+            .iter()
+            .zip(&self.document.items)
+            .filter(|(old, new)| old.rect != new.rect)
+            .map(|(old, _)| (old.id, old.rect))
+            .collect();
+        self.checkpoint(before);
+        self.glide_with(moved, self.document.camera, cx);
+    }
+
+    fn split(&mut self, cx: &mut Context<Self>) {
+        self.cancel_drag();
+        let before = self.settled_items();
+        let mut ids = self.picked.clone();
+        ids.extend(self.selected);
+        if !groups::split(&mut self.document.items, &ids) {
+            return self.show_notice("The selected objects are not in a group".into(), cx);
+        }
+        self.checkpoint(before);
         self.changed(cx);
     }
 
@@ -998,13 +1304,19 @@ impl Board {
             self.select(self.selected, window, cx);
         }
         let before = self.document.items.clone();
-        if let Some(bounds) = self.rects_except(None).into_iter().reduce(Rect::union) {
+        if let Some(bounds) = self.taken_except(&[]).into_iter().reduce(Rect::union) {
             let (width, height) = viewport(window);
             let area = (width - 2.0 * MARGIN, height - TOP_STRIP - 2.0 * MARGIN);
-            let sizes: Vec<_> = before.iter().map(|i| (i.rect.w, i.rect.h)).collect();
+            let units = units(&before);
+            let sizes: Vec<_> = units.iter().map(|u| (u.rect.w, u.rect.h)).collect();
             let corners = geometry::arrange(&sizes, (area.0.max(1.0), area.1.max(1.0)));
-            for (item, (x, y)) in self.document.items.iter_mut().zip(corners) {
-                item.rect = item.rect.at(bounds.x + x, bounds.y + y);
+            for (unit, (x, y)) in units.iter().zip(corners) {
+                let shift = (bounds.x + x - unit.rect.x, bounds.y + y - unit.rect.y);
+                for item in &mut self.document.items {
+                    if unit.ids.contains(&item.id) {
+                        item.rect = item.rect.at(item.rect.x + shift.0, item.rect.y + shift.1);
+                    }
+                }
             }
         }
         let mut moved = HashMap::new();
@@ -1018,13 +1330,38 @@ impl Board {
 
     fn fit_camera(&self, window: &Window) -> Camera {
         let (width, height) = viewport(window);
-        let mut camera = Camera::fit(
-            &self.rects_except(None),
-            (width, height - TOP_STRIP),
-            MARGIN,
-        );
+        let mut camera = Camera::fit(&self.taken_except(&[]), (width, height - TOP_STRIP), MARGIN);
         camera.pan.1 += TOP_STRIP;
         camera
+    }
+
+    /// Centres what is at this point of the window and enlarges it, or goes back to showing
+    /// everything if that was done already.
+    fn focus_on(&mut self, at: (f32, f32), window: &Window, cx: &mut Context<Self>) {
+        let (width, height) = viewport(window);
+        let area = Rect::new(0.0, TOP_STRIP, width, height - TOP_STRIP);
+        let (x, y) = self.shown.to_board(at);
+        let spot = Rect::new(x, y, 0.0, 0.0);
+        let units = units(&self.document.items);
+        let camera = match units.iter().rfind(|unit| unit.rect.contains(&spot)) {
+            Some(unit) => Camera::focus(unit.rect, area, MARGIN),
+            None if self.document.camera.zoom < 0.99 => {
+                let mut camera = Camera::default();
+                camera.center_on(spot, area);
+                camera
+            }
+            None => self.fit_camera(window),
+        };
+        let now = self.document.camera;
+        let there = (camera.zoom / now.zoom - 1.0).abs() < 0.01
+            && (camera.pan.0 - now.pan.0).abs() < 1.0
+            && (camera.pan.1 - now.pan.1).abs() < 1.0;
+        let camera = if there {
+            self.fit_camera(window)
+        } else {
+            camera
+        };
+        self.glide_to(camera, cx);
     }
 
     fn zoom(&mut self, anchor: (f32, f32), factor: f32, cx: &mut Context<Self>) {
@@ -1068,7 +1405,12 @@ impl Board {
             }
             _ => {}
         }
-        self.history_key = name == "z" && command;
+        let step = if modifiers.shift {
+            Step::Redo
+        } else {
+            Step::Undo
+        };
+        self.history_key = (name == "z" && command).then_some(step);
         if self.editing {
             if self.editor.read(cx).is_composing() {
                 return false;
@@ -1087,6 +1429,7 @@ impl Board {
                     self.paste(!modifiers.shift, window, cx);
                     true
                 }
+                "z" if command => self.step_format(step, window, cx),
                 _ => false,
             };
         }
@@ -1108,13 +1451,15 @@ impl Board {
             }
             "v" if command => self.paste(!modifiers.shift, window, cx),
             "z" if command => self.step_history(!modifiers.shift, window, cx),
+            "g" if command && modifiers.shift => self.split(cx),
+            "g" if command => self.join(cx),
             "a" if command && modifiers.shift => self.arrange(window, cx),
             "a" if command => {
                 let ids = self.document.items.iter().map(|item| item.id).collect();
                 self.select_all(ids, window, cx);
             }
             "backspace" | "delete" if plain => self.delete(window, cx),
-            "escape" if plain && (self.selected.is_some() || !self.group.is_empty()) => {
+            "escape" if plain && (self.selected.is_some() || !self.picked.is_empty()) => {
                 self.select(None, window, cx)
             }
             "escape" if plain => self.with_window(window, cx, |w| w.orderOut(None)),
@@ -1138,43 +1483,157 @@ impl Board {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let grouped = self.group.contains(&id) && event.click_count == 1;
-        if !grouped && (self.selected != Some(id) || self.editing) {
+        if event.modifiers.platform
+            && let Some(link) = self.link_at(id, event.position, window, cx)
+        {
+            return cx.open_url(&link);
+        }
+        if adds(&event.modifiers) {
+            return self.toggle(id, window, cx);
+        }
+        if event.click_count != 2 {
+            return self.pick(id, event.position, window, cx);
+        }
+        // Also reaches a single object of a group.
+        if self.selected != Some(id) || self.editing {
             self.select(Some(id), window, cx);
         }
-        let Some(item) = self.item(id) else { return };
-        let rect = item.rect;
-        if event.click_count == 2 {
-            match &item.kind {
-                Kind::Text { text, spans } => {
-                    let (x, y) = self
-                        .document
-                        .camera
-                        .to_board((event.position.x.into(), event.position.y.into()));
-                    let inside = (x - rect.x - TEXT_PADDING.0, y - rect.y - TEXT_PADDING.1);
-                    let caret = index_at(text, spans, inside, window, cx);
-                    self.begin_edit(Some(caret), cx);
-                }
-                Kind::File { .. } => self.preview(window, cx),
-            }
-            self.drag = None;
-            return;
+        match self.text_index(id, event.position, window, cx) {
+            Some(caret) => self.begin_edit(Some(caret), cx),
+            None => self.preview(window, cx),
+        }
+        self.drag = None;
+    }
+
+    /// The byte of a text object that is closest to a point of the window.
+    fn text_index(&self, id: u64, at: Point<Pixels>, window: &Window, cx: &App) -> Option<usize> {
+        let item = self.item(id)?;
+        let Kind::Text { text, spans } = &item.kind else {
+            return None;
+        };
+        let camera = self.document.camera;
+        let (x, y) = camera.to_board((at.x.into(), at.y.into()));
+        let inside = (
+            x - item.rect.x - TEXT_PADDING.0,
+            y - item.rect.y - TEXT_PADDING.1,
+        );
+        let wrap = wrap_width(item.size);
+        Some(index_at(text, spans, inside, wrap, window, cx))
+    }
+
+    fn link_at(&self, id: u64, at: Point<Pixels>, window: &Window, cx: &App) -> Option<String> {
+        let index = self.text_index(id, at, window, cx)?;
+        let text = rich_text(self.item(id)?)?;
+        let link = text.link_at(index).filter(|link| is_web_link(link));
+        link.map(str::to_owned)
+    }
+
+    /// Selects the unit of an object, and moves everything selected with the pointer.
+    fn pick(&mut self, id: u64, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let grouped = self.item(id).is_some_and(|item| item.group.is_some());
+        let selected = self.selected == Some(id) && !self.editing && !grouped;
+        if !selected && !self.picked.contains(&id) {
+            self.select_unit(id, window, cx);
         }
         self.drag = Some(Drag {
             id,
-            start: event.position,
+            start: at,
             origins: self
                 .document
                 .items
                 .iter()
-                .filter(|item| item.id == id || (grouped && self.group.contains(&item.id)))
+                .filter(|item| item.id == id || self.picked.contains(&item.id))
                 .map(|item| (item.id, item.rect))
                 .collect(),
             moved: false,
+            resize: None,
         });
     }
 
+    fn handle_mouse_down(
+        &mut self,
+        id: u64,
+        edges: Edges,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(item) = self.item(id) else { return };
+        if event.click_count == 2 {
+            return self.reset_size(id, window, cx);
+        }
+        self.drag = Some(Drag {
+            id,
+            start: event.position,
+            origins: vec![(id, item.rect)],
+            moved: false,
+            resize: Some(Resize {
+                edges,
+                size: item.size,
+            }),
+        });
+    }
+
+    /// Lets a text have the size it needs again.
+    fn reset_size(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_drag();
+        let before = self.document.items.clone();
+        let Some(item) = self.item_mut(id).filter(|item| item.size.is_some()) else {
+            return;
+        };
+        item.size = None;
+        if let Some(text) = self.item(id).and_then(rich_text) {
+            self.set_text(id, text, window, cx);
+        }
+        // During an edit, the end of it takes care of these.
+        if !self.editing {
+            self.settle(id);
+            self.checkpoint(before);
+        }
+    }
+
+    fn resize(
+        &mut self,
+        id: u64,
+        origin: Rect,
+        Resize { edges, size }: Resize,
+        shift: (f32, f32),
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(item) = self.item(id) else { return };
+        let (size, rect) = match &item.kind {
+            Kind::Text { text, spans } => {
+                let min = (
+                    MIN_TEXT_WIDTH + 2.0 * TEXT_PADDING.0 + TEXT_SLACK,
+                    LINE_HEIGHT + 2.0 * TEXT_PADDING.1,
+                );
+                let pulled = edges.resize(origin, shift, min);
+                // Unless it is pulled too, the height follows the text.
+                let height = if edges.top || edges.bottom {
+                    pulled.h
+                } else {
+                    size.map_or(0.0, |size| size.1)
+                };
+                let size = Some((pulled.w, height));
+                let actual = text_size(text, spans, size, window, cx);
+                (size, edges.sized(origin, actual))
+            }
+            Kind::File { .. } => {
+                let rect = edges.scale(origin, shift, MIN_RESIZED_FILE, CAPTION_HEIGHT);
+                (None, rect)
+            }
+        };
+        if let Some(item) = self.item_mut(id) {
+            (item.size, item.rect) = (size, rect);
+        }
+        cx.notify();
+    }
+
     fn mouse_move(&mut self, event: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.map_drag.is_some() {
+            return self.move_map(event, window, cx);
+        }
         if self.marquee.is_some() {
             return self.move_marquee(event, window, cx);
         }
@@ -1190,6 +1649,10 @@ impl Board {
             return;
         }
         drag.moved = true;
+        if let (Some(resize), Some(origin)) = (drag.resize, drag.origin(drag.id)) {
+            let (id, shift) = (drag.id, (dx / zoom, dy / zoom));
+            return self.resize(id, origin, resize, shift, window, cx);
+        }
         for item in &mut self.document.items {
             if let Some(origin) = drag.origin(item.id) {
                 item.rect = item.rect.at(origin.x + dx / zoom, origin.y + dy / zoom);
@@ -1198,12 +1661,13 @@ impl Board {
         cx.notify();
     }
 
-    fn start_marquee(&mut self, at: Point<Pixels>) {
+    fn start_marquee(&mut self, at: Point<Pixels>, base: Vec<u64>) {
         self.marquee = Some(Marquee {
             start: self.document.camera.to_board((at.x.into(), at.y.into())),
             from: at,
             to: at,
             moved: false,
+            base,
         });
     }
 
@@ -1223,16 +1687,25 @@ impl Board {
         marquee.to = event.position;
         let delta = event.position - marquee.from;
         marquee.moved |= f32::from(delta.x).hypot(f32::from(delta.y)) >= DRAG_THRESHOLD;
+        if marquee.moved && self.selected.is_some() {
+            // It is one of several from now on. Selecting nothing also ends the marquee.
+            let marquee = self.marquee.take();
+            self.select(None, window, cx);
+            self.marquee = marquee;
+        }
         self.update_marquee(cx);
     }
 
     /// Selects what the rectangle touches now.
     fn update_marquee(&mut self, cx: &mut Context<Self>) {
         if let Some(area) = self.marquee_rect() {
-            let items = self.document.items.iter();
-            self.group = items
-                .filter(|item| item.rect.intersects(&area))
-                .map(|item| item.id)
+            let base = self.marquee.as_ref().map_or(&[][..], |m| &m.base);
+            self.picked = units(&self.document.items)
+                .into_iter()
+                .filter(|unit| {
+                    unit.rect.intersects(&area) || unit.ids.iter().any(|id| base.contains(id))
+                })
+                .flat_map(|unit| unit.ids)
                 .collect();
             cx.notify();
         }
@@ -1251,33 +1724,168 @@ impl Board {
         // The objects may have changed since the pointer last moved.
         self.update_marquee(cx);
         if self.marquee.take().is_some_and(|marquee| marquee.moved) {
-            let ids = std::mem::take(&mut self.group);
+            let ids = std::mem::take(&mut self.picked);
             self.select_all(ids, window, cx);
         }
     }
 
     fn mouse_up(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.map_drag = None;
         self.finish_marquee(window, cx);
         self.drop_item(window, cx);
+    }
+
+    fn mouse_pressed(&mut self, cx: &App) {
+        self.stop_glide();
+        self.forced = None;
+        self.highlight = if self.editing {
+            self.editor.read(cx).selected_range()
+        } else {
+            0..0
+        };
+    }
+
+    /// A force click on highlighted text will open its menu.
+    fn force_click(&mut self, event: &MousePressureEvent, cx: &mut Context<Self>) {
+        if event.stage != PressureStage::Force || !self.editing || self.forced.is_some() {
+            return;
+        }
+        let now = self.editor.read(cx).selected_range();
+        let before = self.highlight.clone();
+        let range = if !before.is_empty() && before.start <= now.start && now.end <= before.end {
+            before
+        } else {
+            now
+        };
+        if !range.is_empty() {
+            self.forced = Some(range.clone());
+            self.editor
+                .update(cx, |editor, cx| editor.set_selected_range(range, cx));
+        }
+    }
+
+    /// Opens the menu of force clicked text. Not before the button is released, as the menu
+    /// would keep the release from the editor.
+    fn open_forced_menu(
+        &mut self,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(range) = self.forced.take() else {
+            return;
+        };
+        cx.defer_in(window, move |board, window, cx| {
+            if !board.editing {
+                return;
+            }
+            // The pointer may have changed it on the way.
+            board.editor.update(cx, |editor, cx| {
+                editor.set_selected_range(range.clone(), cx)
+            });
+            if let Some(text) = board.selected_item().and_then(rich_text) {
+                format_menu(&text, range).show(position, window, cx);
+            }
+        });
+    }
+
+    /// Where the minimap is in the window, and how it shows the board.
+    fn map(&self, window: &Window) -> Option<(Rect, Camera)> {
+        let bounds = units(&self.document.items)
+            .into_iter()
+            .map(|unit| unit.rect)
+            .reduce(Rect::union)?;
+        let (width, height) = viewport(window);
+        let scale = (width * 0.3 / MAP_SIZE.0).min(1.0);
+        let size = (MAP_SIZE.0 * scale, MAP_SIZE.1 * scale);
+        let place = Rect::new(
+            width - MAP_MARGIN - size.0,
+            height - MAP_MARGIN - size.1,
+            size.0,
+            size.1,
+        );
+        let map = match &self.map_drag {
+            Some(drag) => drag.map,
+            None => Camera::overview(bounds.union(self.view(window)), size, MAP_PADDING),
+        };
+        Some((place, map))
+    }
+
+    /// The part of the board that is in the window now.
+    fn view(&self, window: &Window) -> Rect {
+        let (width, height) = viewport(window);
+        self.shown
+            .view(Rect::new(0.0, TOP_STRIP, width, height - TOP_STRIP))
+    }
+
+    /// The camera that centres the point of the board under this point of the minimap.
+    fn camera_from_map(&self, at: Point<Pixels>, window: &Window) -> Option<Camera> {
+        let (place, map) = self.map(window)?;
+        let (x, y) = map.to_board((f32::from(at.x) - place.x, f32::from(at.y) - place.y));
+        let (width, height) = viewport(window);
+        let mut camera = self.document.camera;
+        let area = Rect::new(0.0, TOP_STRIP, width, height - TOP_STRIP);
+        camera.center_on(Rect::new(x, y, 0.0, 0.0), area);
+        Some(camera)
+    }
+
+    fn map_mouse_down(&mut self, at: Point<Pixels>, window: &Window, cx: &mut Context<Self>) {
+        let Some((_, map)) = self.map(window) else {
+            return;
+        };
+        self.map_drag = Some(MapDrag {
+            map,
+            start: at,
+            moved: false,
+        });
+        if let Some(camera) = self.camera_from_map(at, window) {
+            self.glide_to(camera, cx);
+        }
+    }
+
+    fn move_map(&mut self, event: &MouseMoveEvent, window: &Window, cx: &mut Context<Self>) {
+        let Some(drag) = &mut self.map_drag else {
+            return;
+        };
+        if event.pressed_button != Some(MouseButton::Left) {
+            // The button was released outside the window.
+            self.map_drag = None;
+            return cx.notify();
+        }
+        let delta = event.position - drag.start;
+        drag.moved |= f32::from(delta.x).hypot(f32::from(delta.y)) >= DRAG_THRESHOLD;
+        if drag.moved
+            && let Some(camera) = self.camera_from_map(event.position, window)
+        {
+            self.stop_glide();
+            self.document.camera = camera;
+            self.changed(cx);
+        }
     }
 
     fn drop_item(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(drag) = self.drag.take() else { return };
         if !drag.moved {
-            // A plain click on one of several selected objects selects just that one.
-            if self.group.contains(&drag.id) {
-                self.select(Some(drag.id), window, cx);
+            // A plain click on one of several selected units selects just that one.
+            if self.picked.contains(&drag.id) {
+                self.select_unit(drag.id, window, cx);
             }
             return;
         }
         let mut before = self.document.items.clone();
         restore(&mut before, &drag);
-        let (moving, others): (Vec<&Item>, Vec<&Item>) = self
-            .document
-            .items
-            .iter()
-            .partition(|item| drag.origin(item.id).is_some());
-        let rects = |items: Vec<&Item>| items.iter().map(|item| item.rect).collect::<Vec<_>>();
+        if drag.resize.is_some() {
+            // During an edit, the end of it takes care of these.
+            if !self.editing && before != self.document.items {
+                self.settle(drag.id);
+                self.checkpoint(before);
+            }
+            return self.changed(cx);
+        }
+        let (moving, others): (Vec<Unit>, Vec<Unit>) = units(&self.document.items)
+            .into_iter()
+            .partition(|unit| unit.ids.iter().any(|id| drag.origin(*id).is_some()));
+        let rects = |units: Vec<Unit>| units.iter().map(|unit| unit.rect).collect::<Vec<_>>();
         let (dx, dy) = nearest_free_shift(&rects(moving), &rects(others));
         for item in &mut self.document.items {
             if drag.origin(item.id).is_some() {
@@ -1310,10 +1918,25 @@ impl Board {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.group.contains(&id) {
-            return NativeMenu::new()
+        if self.selected != Some(id) && !self.picked.contains(&id) {
+            self.select_unit(id, window, cx);
+        }
+        if self.picked.contains(&id) {
+            let picked: Vec<Unit> = units(&self.document.items)
+                .into_iter()
+                .filter(|unit| unit.ids.iter().any(|id| self.picked.contains(id)))
+                .collect();
+            let mut menu = NativeMenu::new();
+            if picked.len() > 1 {
+                menu = menu.menu("Group (⌘G)", Box::new(GroupItems));
+            }
+            if picked.iter().any(|unit| unit.group.is_some()) {
+                menu = menu.menu("Ungroup (⇧⌘G)", Box::new(UngroupItems));
+            }
+            return menu
+                .separator()
                 .menu(
-                    format!("Delete {} Objects", self.group.len()),
+                    format!("Delete {} Objects", self.picked.len()),
                     Box::new(DeleteItem),
                 )
                 .show(position, window, cx);
@@ -1334,12 +1957,17 @@ impl Board {
 
     // MARK: Rendering
 
-    fn render_item(&self, item: &Item, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_item(
+        &self,
+        item: &Item,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let id = item.id;
         let zoom = self.shown.zoom;
         let rect = self.rect_on_screen(item);
         let selected = self.selected == Some(id);
-        let grouped = self.group.contains(&id);
+        let grouped = self.picked.contains(&id);
         let editing = selected && self.editing;
         let dragging = self
             .drag
@@ -1347,7 +1975,10 @@ impl Board {
             .is_some_and(|drag| drag.moved && drag.origin(id).is_some());
 
         let content = match &item.kind {
-            Kind::Text { text, spans } => self.render_text(text, spans, zoom, selected, editing),
+            Kind::Text { text, spans } => {
+                let lines = break_lines(text, spans, wrap_width(item.size), window, cx);
+                self.render_text(lines, item.rect.w, selected, editing, cx)
+            }
             Kind::File {
                 folder,
                 name,
@@ -1364,9 +1995,13 @@ impl Board {
                     .size_full()
                     .child(if *thumbnail {
                         picture.child(
-                            img(self.store.thumbnail(folder))
+                            img(self.picture(folder, window, cx))
+                                .debug_selector(|| "picture".into())
+                                // Not `h_full`: the width follows only a height in pixels, and
+                                // otherwise stays that of the thumbnail.
+                                .h(px(height))
                                 .max_w_full()
-                                .max_h_full()
+                                .object_fit(ObjectFit::Contain)
                                 .rounded(px(4.0 * zoom))
                                 // Keeps dark pictures visible on the dark board.
                                 .border_1()
@@ -1449,35 +2084,37 @@ impl Board {
 
     fn render_text(
         &self,
-        text: &str,
-        spans: &[Span],
-        zoom: f32,
+        lines: RichText,
+        width: f32,
         selected: bool,
         editing: bool,
+        cx: &App,
     ) -> gpui_kit::AnyElement {
+        let zoom = self.shown.zoom;
         // Offsets make up for the 1px border around the object.
         let (left, top) = (TEXT_PADDING.0 * zoom - 1.0, TEXT_PADDING.1 * zoom - 1.0);
+        let runs = text_runs(&lines.text, &lines.spans, cx);
         let label = div()
             .absolute()
             .left(px(left))
             .top(px(top))
-            .right_0()
+            .whitespace_nowrap()
             .text_size(px(FONT_SIZE * zoom))
             .line_height(px(LINE_HEIGHT * zoom))
-            .child(
-                StyledText::new(text.to_owned())
-                    .with_highlights(spans.iter().map(|s| (s.start..s.end, highlight(&s.style)))),
-            );
+            .child(StyledText::new(lines.text).with_runs(runs));
         // Until it is used, the editor of a selected text only takes keys. It waits out of
         // sight so that clicks reach the object.
         let aside = if editing { 0.0 } else { HIDDEN_EDITOR_OFFSET };
-        // The editor pads its text by 4px on each side.
+        // The editor breaks lines itself, so it gets a little room for rounding. It pads its text
+        // by 4px on each side, and wraps it 10px before the right one.
+        let inner = (width - 2.0 * TEXT_PADDING.0 - TEXT_SLACK) * zoom;
+        let width = inner + (TEXT_SLACK * zoom).max(3.0);
         let editor = selected.then(|| {
             div()
                 .absolute()
                 .left(px(left - 4.0 - aside))
                 .top(px(top))
-                .right(px(-4.0 + aside))
+                .w(px(width + 18.0))
                 .bottom_0()
                 .child(self.render_editor(zoom))
         });
@@ -1524,6 +2161,217 @@ impl Board {
                 .whitespace_nowrap()
                 .text_color(rgb(MUTED_COLOR))
                 .child(text),
+        )
+    }
+
+    /// The frames that show which objects are grouped. They stand for the whole group.
+    fn render_groups(&self, window: &Window, cx: &mut Context<Self>) -> Vec<gpui_kit::AnyElement> {
+        let (width, height) = viewport(window);
+        let screen = Rect::new(0.0, 0.0, width, height);
+        let margin = GROUP_MARGIN * self.shown.zoom;
+        units(&self.document.items)
+            .into_iter()
+            .filter_map(|unit| {
+                let (group, id) = (unit.group?, *unit.ids.first()?);
+                let rect = unit
+                    .ids
+                    .iter()
+                    .filter_map(|id| self.item(*id))
+                    .map(|item| self.rect_on_screen(item))
+                    .reduce(Rect::union)?;
+                let rect = Rect::new(
+                    rect.x - margin,
+                    rect.y - margin,
+                    rect.w + 2.0 * margin,
+                    rect.h + 2.0 * margin,
+                );
+                let picked = self.picked.contains(&id);
+                let color = if picked { ACCENT_COLOR } else { MUTED_COLOR };
+                rect.intersects(&screen).then(|| {
+                    div()
+                        .id(("group", group))
+                        .absolute()
+                        .left(px(rect.x))
+                        .top(px(rect.y))
+                        .w(px(rect.w))
+                        .h(px(rect.h))
+                        .rounded(px(8.0))
+                        .border_1()
+                        .border_color(rgba(color << 8 | if picked { 0xff } else { 0x80 }))
+                        .bg(rgba(color << 8 | 0x14))
+                        .cursor(CursorStyle::PointingHand)
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |board, event: &MouseDownEvent, window, cx| {
+                                cx.stop_propagation();
+                                if adds(&event.modifiers) {
+                                    board.toggle(id, window, cx);
+                                } else {
+                                    board.pick(id, event.position, window, cx);
+                                }
+                            }),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |board, event: &MouseDownEvent, window, cx| {
+                                cx.stop_propagation();
+                                board.item_menu(id, event.position, window, cx);
+                            }),
+                        )
+                        .into_any_element()
+                })
+            })
+            .collect()
+    }
+
+    /// The sides and corners of the selected object, to resize it.
+    fn render_handles(&self, cx: &mut Context<Self>) -> Vec<gpui_kit::AnyElement> {
+        let Some(item) = self.selected_item() else {
+            return Vec::new();
+        };
+        let id = item.id;
+        let rect = self.rect_on_screen(item);
+        // On a tiny object they would leave nothing to click on.
+        if rect.w.min(rect.h) < 2.0 * CORNER {
+            return Vec::new();
+        }
+        let (thickness, outside) = HANDLE;
+        // Where a handle starts and how long it is, on one axis.
+        let along = |start: f32, length: f32, low: bool, high: bool| match (low, high) {
+            (true, _) => (start - outside, thickness),
+            (_, true) => (start + length + outside - thickness, thickness),
+            _ => (start, length),
+        };
+        // The corners come last, on top of the sides.
+        [
+            (true, false, false, false),
+            (false, true, false, false),
+            (false, false, true, false),
+            (false, false, false, true),
+            (true, false, true, false),
+            (false, true, true, false),
+            (true, false, false, true),
+            (false, true, false, true),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(index, (left, right, top, bottom))| {
+            let edges = Edges {
+                left,
+                right,
+                top,
+                bottom,
+            };
+            let (x, w) = along(rect.x, rect.w, left, right);
+            let (y, h) = along(rect.y, rect.h, top, bottom);
+            let corner = (left || right) && (top || bottom);
+            let cursor = match (left || right, top || bottom) {
+                (true, true) if left == top => CursorStyle::ResizeUpLeftDownRight,
+                (true, true) => CursorStyle::ResizeUpRightDownLeft,
+                (true, false) => CursorStyle::ResizeLeftRight,
+                _ => CursorStyle::ResizeUpDown,
+            };
+            div()
+                .id(("handle", index))
+                .absolute()
+                .left(px(x))
+                .top(px(y))
+                .w(px(w))
+                .h(px(h))
+                .when(corner, |this| {
+                    this.rounded(px(2.0))
+                        .border_1()
+                        .border_color(rgb(ACCENT_COLOR))
+                        .bg(rgb(BACKGROUND_COLOR))
+                })
+                .cursor(cursor)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |board, event, window, cx| {
+                        cx.stop_propagation();
+                        board.handle_mouse_down(id, edges, event, window, cx);
+                    }),
+                )
+                .into_any_element()
+        })
+        .collect()
+    }
+
+    fn render_map(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        let (place, map) = self.map(window)?;
+        let view = map.to_screen(self.view(window));
+        let items: Vec<(Rect, u32)> = self
+            .document
+            .items
+            .iter()
+            .map(|item| {
+                let chosen = self.selected == Some(item.id) || self.picked.contains(&item.id);
+                let color = if chosen { ACCENT_COLOR } else { MUTED_COLOR };
+                (map.to_screen(item.rect), color)
+            })
+            .collect();
+        let drawing = canvas(
+            |_, _, _| (),
+            move |bounds, _, window, _| {
+                for (rect, color) in items {
+                    // Far away objects stay visible as dots.
+                    let size = size(px(rect.w.max(2.0)), px(rect.h.max(2.0)));
+                    let origin = bounds.origin + point(px(rect.x), px(rect.y));
+                    window.paint_quad(fill(Bounds::new(origin, size), rgb(color)));
+                }
+            },
+        );
+        Some(
+            div()
+                .id("minimap")
+                .absolute()
+                .left(px(place.x))
+                .top(px(place.y))
+                .w(px(place.w))
+                .h(px(place.h))
+                .overflow_hidden()
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(rgba(0xffffff24))
+                .bg(rgba(BACKGROUND_COLOR << 8 | 0xd8))
+                .opacity(if self.map_drag.is_some() {
+                    1.0
+                } else {
+                    MAP_OPACITY
+                })
+                .hover(|style| style.opacity(1.0))
+                .occlude()
+                .cursor(CursorStyle::PointingHand)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|board, event: &MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        board.map_mouse_down(event.position, window, cx);
+                    }),
+                )
+                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                // The board does not see the pointer here, not even during a drag.
+                .on_mouse_move(
+                    cx.listener(|board, event, window, cx| board.mouse_move(event, window, cx)),
+                )
+                .on_scroll(cx.listener(|board, event, _, cx| board.scroll(event, cx)))
+                .child(drawing.absolute().size_full())
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(view.x))
+                        .top(px(view.y))
+                        .w(px(view.w))
+                        .h(px(view.h))
+                        .rounded(px(2.0))
+                        .border_1()
+                        .border_color(rgb(ACCENT_COLOR))
+                        .bg(rgba(ACCENT_COLOR << 8 | 0x1a)),
+                ),
         )
     }
 
@@ -1646,7 +2494,7 @@ impl Render for Board {
         visible.sort_by_key(|item| on_top(item));
         let items: Vec<_> = visible
             .into_iter()
-            .map(|item| self.render_item(item, cx).into_any_element())
+            .map(|item| self.render_item(item, window, cx).into_any_element())
             .collect();
 
         let file_selected = matches!(
@@ -1681,6 +2529,8 @@ impl Render for Board {
             .on_action(cx.listener(|board, _: &PreviewItem, window, cx| board.preview(window, cx)))
             .on_action(cx.listener(|board, _: &EditItem, _, cx| board.begin_edit(None, cx)))
             .on_action(cx.listener(|board, _: &DeleteItem, window, cx| board.delete(window, cx)))
+            .on_action(cx.listener(|board, _: &GroupItems, _, cx| board.join(cx)))
+            .on_action(cx.listener(|board, _: &UngroupItems, _, cx| board.split(cx)))
             .on_action(
                 cx.listener(|board, _: &PasteHere, window, cx| board.paste(true, window, cx)),
             )
@@ -1691,7 +2541,16 @@ impl Render for Board {
                     cx.reveal_path(&path);
                 }
             }))
-            .capture_any_mouse_down(cx.listener(|board, _, _, _| board.stop_glide()))
+            .on_action(
+                cx.listener(|board, Format(transform): &Format, window, cx| {
+                    board.transform(*transform, window, cx)
+                }),
+            )
+            .capture_any_mouse_down(cx.listener(|board, _, _, cx| board.mouse_pressed(cx)))
+            .capture_mouse_pressure(cx.listener(|board, event, _, cx| board.force_click(event, cx)))
+            .capture_any_mouse_up(cx.listener(|board, event: &MouseUpEvent, window, cx| {
+                board.open_forced_menu(event.position, window, cx)
+            }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|board, event: &MouseDownEvent, window, cx| {
@@ -1699,9 +2558,13 @@ impl Render for Board {
                     window.prevent_default();
                     if event.click_count == 2 {
                         board.new_text(event.position, window, cx);
+                    } else if adds(&event.modifiers) {
+                        board.finish_edit(window, cx);
+                        let base = board.selected_units();
+                        board.start_marquee(event.position, base);
                     } else {
                         board.select(None, window, cx);
-                        board.start_marquee(event.position);
+                        board.start_marquee(event.position, Vec::new());
                     }
                 }),
             )
@@ -1733,12 +2596,54 @@ impl Render for Board {
                 board.zoom(anchor, 1.0 + event.delta, cx);
             }))
             .children(waiting_editor)
+            .children(self.render_groups(window, cx))
             .children(items)
+            .children(self.render_handles(cx))
             .children(self.render_details(window))
             .children(self.render_marquee())
+            .children(self.render_map(window, cx))
             .child(self.render_top_strip(cx))
             .children(self.render_status())
     }
+}
+
+/// Whether a click with these keys adds to the selection.
+fn adds(modifiers: &Modifiers) -> bool {
+    modifiers.shift || modifiers.platform
+}
+
+/// The menu for a highlighted part of a text.
+fn format_menu(text: &RichText, range: Range<usize>) -> NativeMenu {
+    let groups: [&[(&str, Transform)]; 4] = [
+        &[
+            ("Bold", Transform::Bold),
+            ("Italic", Transform::Italic),
+            ("Underline", Transform::Underline),
+            ("Strikethrough", Transform::Strikethrough),
+            ("Code", Transform::Code),
+        ],
+        &[
+            ("Bullet List", Transform::Bullets),
+            ("Numbered List", Transform::Numbers),
+        ],
+        &[
+            ("UPPERCASE", Transform::Uppercase),
+            ("lowercase", Transform::Lowercase),
+            ("Capitalize", Transform::Capitalize),
+        ],
+        &[("Clear Formatting", Transform::Clear)],
+    ];
+    let mut menu = NativeMenu::new();
+    for (index, group) in groups.into_iter().enumerate() {
+        if index > 0 {
+            menu = menu.separator();
+        }
+        for (label, transform) in group {
+            let checked = text.has(range.clone(), *transform);
+            menu = menu.menu_with_check(*label, checked, Box::new(Format(*transform)));
+        }
+    }
+    menu
 }
 
 /// Drawn over an object that was just added: a pen line around it and a handwritten "new!".
@@ -1833,8 +2738,10 @@ async fn import(store: &Store, content: Content) -> Result<Imported> {
         Content::Text(_) => anyhow::bail!("text is not imported as a file"),
     };
     let thumbnail = store.thumbnail(&folder);
+    // Larger than shown at first, so that it stays sharp when the object is enlarged.
+    let size = (2.0 * THUMBNAIL.0, 2.0 * THUMBNAIL.1);
     let written =
-        native::write_thumbnail(store.file(&folder, &name), thumbnail.clone(), THUMBNAIL).await;
+        native::write_thumbnail(store.file(&folder, &name), thumbnail.clone(), size).await;
     // A file without a preview is still worth keeping, so this only falls back to an icon.
     let size = written.and_then(|()| png_size(&thumbnail));
     if let Err(error) = &size {
@@ -1857,6 +2764,19 @@ async fn import(store: &Store, content: Content) -> Result<Imported> {
     })
 }
 
+async fn write_large_thumbnail(store: &Store, folder: &str, name: &str) -> Result<()> {
+    let target = store.large_thumbnail(folder);
+    if target.exists() {
+        return Ok(());
+    }
+    // Renamed when complete, as the app may quit while it is written.
+    let partial = target.with_extension("partial.png");
+    let size = (LARGE_THUMBNAIL, LARGE_THUMBNAIL);
+    native::write_thumbnail(store.file(folder, name), partial.clone(), size).await?;
+    std::fs::rename(partial, target)?;
+    Ok(())
+}
+
 /// Reads the size from a PNG header.
 fn png_size(path: &std::path::Path) -> Result<(u32, u32)> {
     use std::io::Read as _;
@@ -1873,11 +2793,14 @@ fn png_size(path: &std::path::Path) -> Result<(u32, u32)> {
     Ok((width, height))
 }
 
-/// Puts the dragged objects back where they were.
+/// Puts the dragged objects back as they were.
 fn restore(items: &mut [Item], drag: &Drag) {
     for item in items {
         if let Some(origin) = drag.origin(item.id) {
             item.rect = origin;
+            if let Some(resize) = &drag.resize {
+                item.size = resize.size;
+            }
         }
     }
 }
@@ -1904,7 +2827,10 @@ fn highlight(style: &Style) -> HighlightStyle {
         color: color.map(|color| rgb(color).into()),
         font_weight: style.bold.then_some(FontWeight::BOLD),
         font_style: style.italic.then_some(FontStyle::Italic),
-        background_color: background.map(|color| rgb(color).into()),
+        background_color: background
+            .map(rgb)
+            .or(style.code.then(|| rgba(0xffffff20)))
+            .map(Into::into),
         underline: (style.underline || is_link).then(|| UnderlineStyle {
             thickness: px(1.0),
             ..Default::default()
@@ -1924,9 +2850,9 @@ fn decorations(spans: &[Span]) -> Vec<TextDecoration> {
         .collect()
 }
 
-/// Lays text out at 100% zoom. One entry per line of `text`.
-fn shape(text: &str, spans: &[Span], window: &Window, cx: &App) -> Vec<WrappedLine> {
+fn text_runs(text: &str, spans: &[Span], cx: &App) -> Vec<TextRun> {
     let style = TextStyle {
+        color: rgb(TEXT_COLOR).into(),
         font_family: cx.theme().font_family.clone(),
         ..Default::default()
     };
@@ -1934,28 +2860,81 @@ fn shape(text: &str, spans: &[Span], window: &Window, cx: &App) -> Vec<WrappedLi
     let mut end = 0;
     for span in spans {
         runs.push(style.to_run(span.start - end));
-        let look = style.clone().highlight(highlight(&span.style));
+        let mut look = style.clone().highlight(highlight(&span.style));
+        if span.style.code {
+            look.font_family = CODE_FONT.into();
+        }
         runs.push(look.to_run(span.end - span.start));
         end = span.end;
     }
     runs.push(style.to_run(text.len() - end));
     runs.retain(|run| run.len > 0);
+    runs
+}
+
+/// Lays text out at 100% zoom, in lines up to `wrap` wide. One entry per line of `text`.
+fn shape(text: &str, spans: &[Span], wrap: f32, window: &Window, cx: &App) -> Vec<WrappedLine> {
     window
         .text_system()
         .shape_text(
             SharedString::from(text.to_owned()),
             px(FONT_SIZE),
-            &runs,
-            Some(px(TEXT_WIDTH)),
+            &text_runs(text, spans, cx),
+            Some(px(wrap)),
             None,
         )
         .map(|lines| lines.into_vec())
         .unwrap_or_default()
 }
 
-fn measure(text: &str, spans: &[Span], window: &Window, cx: &App) -> (f32, f32) {
+/// The text with a line break wherever `shape` wraps it. Letters do not get wider evenly with the
+/// zoom, so this keeps the lines the same, and inside the measured size, at any zoom.
+fn break_lines(text: &str, spans: &[Span], wrap: f32, window: &Window, cx: &App) -> RichText {
+    let mut breaks = Vec::new();
+    let mut start = 0;
+    for line in shape(text, spans, wrap, window, cx) {
+        for wrapped in line.wrap_boundaries() {
+            // The first glyph after the break.
+            breaks.push(start + line.runs()[wrapped.run_ix].glyphs[wrapped.glyph_ix].index);
+        }
+        start += line.len() + 1;
+    }
+    let mut broken = RichText {
+        text: text.to_owned(),
+        spans: spans.to_vec(),
+    };
+    for at in breaks.into_iter().rev() {
+        broken.text.insert(at, '\n');
+        for span in &mut broken.spans {
+            span.start += usize::from(span.start >= at);
+            span.end += usize::from(span.end > at);
+        }
+    }
+    broken
+}
+
+/// The width of the lines of a text object with this `Item::size`.
+fn wrap_width(size: Option<(f32, f32)>) -> f32 {
+    size.map_or(TEXT_WIDTH, |(width, _)| {
+        (width - 2.0 * TEXT_PADDING.0 - TEXT_SLACK).max(MIN_TEXT_WIDTH)
+    })
+}
+
+/// The size of a text object, given its `Item::size`.
+fn text_size(
+    text: &str,
+    spans: &[Span],
+    wanted: Option<(f32, f32)>,
+    window: &Window,
+    cx: &App,
+) -> (f32, f32) {
+    let needed = measure(text, spans, wrap_width(wanted), window, cx);
+    wanted.map_or(needed, |(width, height)| (width, height.max(needed.1)))
+}
+
+fn measure(text: &str, spans: &[Span], wrap: f32, window: &Window, cx: &App) -> (f32, f32) {
     let (mut width, mut height) = (0f32, 0f32);
-    for line in shape(text, spans, window, cx) {
+    for line in shape(text, spans, wrap, window, cx) {
         let size = line.size(px(LINE_HEIGHT));
         width = width.max(size.width.into());
         height += f32::from(size.height);
@@ -1967,10 +2946,17 @@ fn measure(text: &str, spans: &[Span], window: &Window, cx: &App) -> (f32, f32) 
 }
 
 /// The byte index of the character closest to a point inside the text.
-fn index_at(text: &str, spans: &[Span], (x, y): (f32, f32), window: &Window, cx: &App) -> usize {
+fn index_at(
+    text: &str,
+    spans: &[Span],
+    (x, y): (f32, f32),
+    wrap: f32,
+    window: &Window,
+    cx: &App,
+) -> usize {
     let mut top = 0.0;
     let mut start = 0;
-    for line in shape(text, spans, window, cx) {
+    for line in shape(text, spans, wrap, window, cx) {
         let height = f32::from(line.size(px(LINE_HEIGHT)).height);
         if y < top + height {
             let position = point(px(x.max(0.0)), px((y - top).max(0.0)));
@@ -1982,4 +2968,436 @@ fn index_at(text: &str, spans: &[Span], (x, y): (f32, f32), window: &Window, cx:
         start += line.len() + 1;
     }
     text.len()
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::{TestAppContext, VisualTestContext};
+
+    use super::*;
+
+    /// An open board with a text at each of these places, at 100% zoom.
+    fn board<'a>(
+        texts: &[(&str, f32, f32)],
+        cx: &'a mut TestAppContext,
+    ) -> (tempfile::TempDir, Entity<Board>, &'a mut VisualTestContext) {
+        let folder = tempfile::tempdir().unwrap();
+        let store = Store::open(folder.path().into()).unwrap();
+        let items = texts.iter().enumerate().map(|(index, (text, x, y))| Item {
+            id: index as u64 + 1,
+            kind: Kind::Text {
+                text: text.to_string(),
+                spans: Vec::new(),
+            },
+            rect: Rect::new(*x, *y, 100.0, 32.0),
+            added_at: 0,
+            size: None,
+            group: None,
+        });
+        let document = Document {
+            items: items.collect(),
+            ..Document::default()
+        };
+        cx.update(gpui_kit::init);
+        let (board, cx) =
+            cx.add_window_view(|window, cx| Board::new(store, document, |_| (), window, cx));
+        let weak = board.downgrade();
+        cx.update(|_, cx| {
+            cx.intercept_keystrokes(move |event, window, cx| {
+                let handled = weak.update(cx, |board, cx| {
+                    board.handle_key(&event.keystroke, window, cx)
+                });
+                if handled.unwrap_or(false) {
+                    cx.stop_propagation();
+                }
+            })
+            .detach();
+        });
+        cx.simulate_resize(size(px(1000.0), px(700.0)));
+        cx.run_until_parked();
+        (folder, board, cx)
+    }
+
+    fn rect(board: &Entity<Board>, id: u64, cx: &VisualTestContext) -> Rect {
+        board.read_with(cx, |board, _| board.item(id).unwrap().rect)
+    }
+
+    fn rich(board: &Entity<Board>, id: u64, cx: &VisualTestContext) -> RichText {
+        board.read_with(cx, |board, _| rich_text(board.item(id).unwrap()).unwrap())
+    }
+
+    fn drag(from: (f32, f32), to: (f32, f32), cx: &mut VisualTestContext) {
+        let at = |(x, y): (f32, f32)| point(px(x), px(y));
+        let left = MouseButton::Left;
+        cx.simulate_mouse_move(at(from), None, Modifiers::none());
+        cx.simulate_mouse_down(at(from), left, Modifiers::none());
+        cx.simulate_mouse_move(at(to), left, Modifiers::none());
+        cx.simulate_mouse_up(at(to), left, Modifiers::none());
+    }
+
+    fn click(x: f32, y: f32, cx: &mut VisualTestContext) {
+        cx.simulate_click(point(px(x), px(y)), Modifiers::none());
+    }
+
+    #[gpui_kit::test]
+    fn objects_are_picked_one_by_one(cx: &mut TestAppContext) {
+        let texts = [
+            ("one", 100.0, 100.0),
+            ("two", 100.0, 300.0),
+            ("three", 100.0, 200.0),
+            ("four", 400.0, 100.0),
+        ];
+        let (_folder, board, cx) = board(&texts, cx);
+        let picked = |cx: &VisualTestContext| {
+            board.read_with(cx, |board, _| {
+                let mut ids = board.selected_units();
+                ids.sort();
+                (ids, board.selected)
+            })
+        };
+        let with = |keys, x, y, cx: &mut VisualTestContext| {
+            cx.simulate_click(point(px(x), px(y)), keys);
+        };
+        click(110.0, 110.0, cx);
+        with(Modifiers::shift(), 110.0, 310.0, cx);
+        assert_eq!(picked(cx), (vec![1, 2], None));
+        with(Modifiers::command(), 110.0, 210.0, cx);
+        assert_eq!(picked(cx), (vec![1, 2, 3], None));
+        with(Modifiers::shift(), 110.0, 310.0, cx);
+        assert_eq!(picked(cx), (vec![1, 3], None));
+        // A click that misses keeps them.
+        with(Modifiers::shift(), 700.0, 500.0, cx);
+        assert_eq!(picked(cx), (vec![1, 3], None));
+
+        // A group is added and taken out as one.
+        cx.simulate_keystrokes("cmd-g");
+        click(410.0, 110.0, cx);
+        with(Modifiers::shift(), 110.0, 110.0, cx);
+        assert_eq!(picked(cx), (vec![1, 3, 4], None));
+        with(Modifiers::shift(), 110.0, 210.0, cx);
+        assert_eq!(picked(cx), (vec![4], Some(4)));
+
+        // A rectangle adds to the selected object, and leaves its text alone.
+        let at = |x, y| point(px(x), px(y));
+        cx.simulate_mouse_down(at(600.0, 600.0), MouseButton::Left, Modifiers::shift());
+        cx.simulate_mouse_move(at(90.0, 180.0), MouseButton::Left, Modifiers::shift());
+        cx.simulate_mouse_up(at(90.0, 180.0), MouseButton::Left, Modifiers::shift());
+        assert_eq!(picked(cx), (vec![1, 2, 3, 4], None));
+        assert_eq!(
+            board.read_with(cx, |board, _| board.document.items.len()),
+            4
+        );
+    }
+
+    #[gpui_kit::test]
+    fn highlighted_text_is_transformed(cx: &mut TestAppContext) {
+        let (_folder, board, cx) = board(&[("one two", 100.0, 100.0)], cx);
+        click(110.0, 110.0, cx);
+        cx.simulate_keystrokes("enter");
+        let highlight = |cx: &VisualTestContext| {
+            board.read_with(cx, |board, cx| board.editor.read(cx).selected_range())
+        };
+        board.update(cx, |board, cx| {
+            board
+                .editor
+                .update(cx, |editor, cx| editor.set_selected_range(0..3, cx))
+        });
+        cx.run_until_parked();
+
+        // The press clears the highlight, and the force click brings it back.
+        let spot = point(px(115.0), px(115.0));
+        cx.simulate_mouse_move(spot, None, Modifiers::none());
+        cx.simulate_mouse_down(spot, MouseButton::Left, Modifiers::none());
+        assert!(highlight(cx).is_empty());
+        cx.simulate_event(MousePressureEvent {
+            pressure: 1.0,
+            stage: PressureStage::Force,
+            modifiers: Modifiers::none(),
+            position: spot,
+        });
+        assert_eq!(highlight(cx), 0..3);
+        // A real menu cannot open in a test.
+        let forced = board.update(cx, |board, _| board.forced.take());
+        assert_eq!(forced, Some(0..3));
+        cx.simulate_mouse_up(spot, MouseButton::Left, Modifiers::none());
+
+        cx.dispatch_action(Format(Transform::Bold));
+        assert!(rich(&board, 1, cx).has(0..3, Transform::Bold));
+        cx.dispatch_action(Format(Transform::Uppercase));
+        assert_eq!(rich(&board, 1, cx).text, "ONE two");
+        assert_eq!(highlight(cx), 0..3);
+
+        cx.simulate_keystrokes("cmd-z");
+        let text = rich(&board, 1, cx);
+        assert_eq!(text.text, "one two");
+        assert!(text.has(0..3, Transform::Bold));
+        cx.simulate_keystrokes("cmd-z");
+        assert_eq!(rich(&board, 1, cx), RichText::plain("one two"));
+        cx.simulate_keystrokes("shift-cmd-z");
+        assert!(rich(&board, 1, cx).has(0..3, Transform::Bold));
+        cx.simulate_keystrokes("shift-cmd-z");
+        let text = rich(&board, 1, cx);
+        assert_eq!(text.text, "ONE two");
+        assert!(text.has(0..3, Transform::Bold));
+    }
+
+    #[gpui_kit::test]
+    fn a_picture_grows_with_its_object(cx: &mut TestAppContext) {
+        const PNG: &[u8] = b"\x89\x50\x4e\x47\x0d\x0a\x1a\x0a\x00\x00\x00\x0d\x49\x48\x44\x52\x00\x00\x00\x04\x00\x00\x00\x02\x08\x00\x00\x00\x00\x5a\xc3\x22\xbf\x00\x00\x00\x0e\x49\x44\x41\x54\x78\xda\x63\x68\x00\x02\x06\x10\x01\x00\x14\x0a\x04\x01\xf5\xe6\xcd\x91\x00\x00\x00\x00\x49\x45\x4e\x44\xae\x42\x60\x82";
+        let (_folder, board, cx) = board(&[], cx);
+        board.update(cx, |board, cx| {
+            std::fs::create_dir_all(board.store.folder("a")).unwrap();
+            // 4 by 2 pixels.
+            std::fs::write(board.store.thumbnail("a"), PNG).unwrap();
+            board.document.items.push(Item {
+                id: 1,
+                kind: Kind::File {
+                    folder: "a".into(),
+                    name: "a.png".into(),
+                    thumbnail: true,
+                },
+                rect: Rect::new(100.0, 100.0, 100.0, 50.0 + CAPTION_HEIGHT),
+                added_at: 0,
+                size: None,
+                group: None,
+            });
+            cx.notify();
+        });
+        for (w, h) in [(100.0, 50.0), (200.0, 100.0)] {
+            board.update(cx, |board, cx| {
+                board.item_mut(1).unwrap().rect.w = w;
+                board.item_mut(1).unwrap().rect.h = h + CAPTION_HEIGHT;
+                cx.notify();
+            });
+            cx.run_until_parked();
+            let shown = cx.debug_bounds("picture").unwrap().size;
+            let (shown_w, shown_h) = (f32::from(shown.width), f32::from(shown.height));
+            // The border of the object takes a little of the width.
+            assert!((shown_w - w).abs() <= 2.0, "{shown_w} for {w}");
+            assert!((shown_h - h).abs() <= 2.0, "{shown_h} for {h}");
+        }
+    }
+
+    #[gpui_kit::test]
+    fn undo_keeps_the_order_of_typing_and_formatting(cx: &mut TestAppContext) {
+        let (_folder, board, cx) = board(&[("one two", 100.0, 100.0)], cx);
+        click(110.0, 110.0, cx);
+        cx.simulate_keystrokes("enter");
+        let caret = |range: Range<usize>, cx: &mut VisualTestContext| {
+            board.update(cx, |board, cx| {
+                board
+                    .editor
+                    .update(cx, |editor, cx| editor.set_selected_range(range, cx))
+            });
+        };
+        let state = |cx: &VisualTestContext| {
+            let text = rich(&board, 1, cx);
+            let bold = text.has(0..3, Transform::Bold);
+            (text.text, bold)
+        };
+        let is = |text: &str, bold| (text.to_string(), bold);
+        caret(0..3, cx);
+        cx.dispatch_action(Format(Transform::Bold));
+        caret(7..7, cx);
+        cx.simulate_input("xy");
+        cx.simulate_keystrokes("backspace backspace");
+        assert_eq!(state(cx), is("one two", true));
+
+        // The editor joins the two letters, and the two deletions, in one step each.
+        cx.simulate_keystrokes("cmd-z");
+        assert_eq!(state(cx), is("one twoxy", true));
+        cx.simulate_keystrokes("cmd-z");
+        assert_eq!(state(cx), is("one two", true));
+        cx.simulate_keystrokes("cmd-z");
+        assert_eq!(state(cx), is("one two", false));
+        cx.simulate_keystrokes("shift-cmd-z");
+        assert_eq!(state(cx), is("one two", true));
+        cx.simulate_keystrokes("shift-cmd-z");
+        assert_eq!(state(cx), is("one twoxy", true));
+
+        // Deleting after undoing the formatting leaves nothing of it to redo.
+        cx.simulate_keystrokes("cmd-z cmd-z backspace cmd-z");
+        assert_eq!(state(cx), is("one two", false));
+        cx.simulate_keystrokes("shift-cmd-z");
+        assert_eq!(state(cx), is("one tw", false));
+    }
+
+    #[gpui_kit::test]
+    fn lists_carry_on_while_typing(cx: &mut TestAppContext) {
+        let (_folder, board, cx) = board(&[("x", 100.0, 100.0)], cx);
+        click(110.0, 110.0, cx);
+        cx.simulate_keystrokes("enter enter");
+        cx.simulate_input("- a");
+        cx.simulate_keystrokes("enter");
+        cx.simulate_input("b");
+        cx.simulate_keystrokes("enter enter");
+        cx.simulate_input("1. c");
+        cx.simulate_keystrokes("enter");
+        assert_eq!(rich(&board, 1, cx).text, "x\n• a\n• b\n1. c\n2. ");
+        // Undo leaves just the new line, and the edit ends without an empty item.
+        cx.simulate_keystrokes("cmd-z");
+        assert_eq!(rich(&board, 1, cx).text, "x\n• a\n• b\n1. c\n");
+        cx.simulate_keystrokes("shift-cmd-z cmd-enter");
+        assert_eq!(rich(&board, 1, cx).text, "x\n• a\n• b\n1. c");
+    }
+
+    #[gpui_kit::test]
+    fn a_double_tap_zooms_in_and_moves_nothing(cx: &mut TestAppContext) {
+        let (_folder, board, cx) = board(&[("one", 100.0, 100.0), ("two", 600.0, 500.0)], cx);
+        let before = (rect(&board, 1, cx), rect(&board, 2, cx));
+        let mut tap = |at| {
+            cx.update(|window, cx| {
+                board.update(cx, |board, cx| {
+                    board.handle_event(Event::DoubleTap(at), window, cx)
+                })
+            });
+            board.read_with(cx, |board, _| {
+                (board.document.camera, board.item(1).unwrap().rect)
+            })
+        };
+        let (camera, one) = tap((110.0, 110.0));
+        assert!(camera.zoom > 1.5);
+        let shown = camera.to_screen(one);
+        assert!((shown.x + shown.w / 2.0 - 500.0).abs() < 1.0);
+        let center = (shown.x + shown.w / 2.0, shown.y + shown.h / 2.0);
+        let (camera, _) = tap(center);
+        assert!(camera.zoom <= 1.0);
+        assert_eq!(before, (rect(&board, 1, cx), rect(&board, 2, cx)));
+    }
+
+    #[gpui_kit::test]
+    fn a_group_acts_as_one_object(cx: &mut TestAppContext) {
+        let texts = [
+            ("one", 100.0, 100.0),
+            ("two", 100.0, 200.0),
+            ("three", 500.0, 100.0),
+        ];
+        let (_folder, board, cx) = board(&texts, cx);
+        drag((60.0, 60.0), (240.0, 260.0), cx);
+        cx.simulate_keystrokes("cmd-g");
+        click(800.0, 400.0, cx);
+        assert!(board.read_with(cx, |board, _| board.picked.is_empty()));
+
+        drag((110.0, 110.0), (160.0, 310.0), cx);
+        assert_eq!(rect(&board, 1, cx), Rect::new(150.0, 300.0, 100.0, 32.0));
+        assert_eq!(rect(&board, 2, cx), Rect::new(150.0, 400.0, 100.0, 32.0));
+        assert_eq!(rect(&board, 3, cx), Rect::new(500.0, 100.0, 100.0, 32.0));
+
+        // The space between them belongs to the group too.
+        click(800.0, 400.0, cx);
+        click(200.0, 360.0, cx);
+        assert_eq!(board.read_with(cx, |board, _| board.picked.clone()), [1, 2]);
+
+        cx.simulate_keystrokes("shift-cmd-g");
+        let groups = |board: &Board, _: &App| {
+            let items = board.document.items.iter();
+            items.map(|item| item.group.is_some()).collect::<Vec<_>>()
+        };
+        assert_eq!(board.read_with(cx, groups), [false, false, false]);
+        cx.simulate_keystrokes("cmd-z");
+        assert_eq!(board.read_with(cx, groups), [true, true, false]);
+        click(160.0, 310.0, cx);
+        cx.simulate_keystrokes("backspace");
+        assert_eq!(board.read_with(cx, groups), [false]);
+    }
+
+    #[gpui_kit::test]
+    fn resizing_wraps_the_text(cx: &mut TestAppContext) {
+        let words = "several words that need more than one line when it is narrow";
+        let (_folder, board, cx) = board(&[(words, 100.0, 100.0)], cx);
+        click(110.0, 110.0, cx);
+        drag((202.0, 116.0), (252.0, 116.0), cx);
+        let wide = rect(&board, 1, cx);
+        assert_eq!((wide.x, wide.y, wide.w), (100.0, 100.0, 150.0));
+        assert!(wide.h > 32.0);
+
+        // Pulled below what the text needs, only the width follows.
+        let bottom = wide.bottom() + 2.0;
+        drag((252.0, bottom), (202.0, bottom - 60.0), cx);
+        let narrow = rect(&board, 1, cx);
+        assert_eq!(narrow.w, 100.0);
+        assert!(narrow.h > wide.h);
+
+        // Typing keeps the width.
+        cx.simulate_keystrokes("enter");
+        cx.simulate_input(" and even more words");
+        cx.simulate_keystrokes("cmd-enter");
+        let typed = rect(&board, 1, cx);
+        assert_eq!(typed.w, 100.0);
+        assert!(typed.h > narrow.h);
+
+        cx.simulate_keystrokes("cmd-z cmd-z");
+        assert_eq!(rect(&board, 1, cx), wide);
+        cx.simulate_keystrokes("cmd-z");
+        assert_eq!(rect(&board, 1, cx), Rect::new(100.0, 100.0, 100.0, 32.0));
+    }
+
+    #[gpui_kit::test]
+    fn lines_break_where_they_were_measured(cx: &mut TestAppContext) {
+        let (_folder, _board, cx) = board(&[], cx);
+        let text = RichText::plain("aaaa bbbb cccc\ndddd");
+        let bold = Span {
+            start: 5,
+            end: 14,
+            style: Style {
+                bold: true,
+                ..Style::default()
+            },
+        };
+        let (broken, height) = cx.update(|window, cx| {
+            let one_word = measure("aaaa ", &[], TEXT_WIDTH, window, cx).0;
+            // A little more, as the widths are not exact.
+            let wrap = one_word - 2.0 * TEXT_PADDING.0 - TEXT_SLACK + 2.0;
+            let spans = std::slice::from_ref(&bold);
+            let height = measure(&text.text, spans, wrap, window, cx).1;
+            (break_lines(&text.text, spans, wrap, window, cx), height)
+        });
+        assert_eq!(broken.text, "aaaa \nbbbb \ncccc\ndddd");
+        assert_eq!((broken.spans[0].start, broken.spans[0].end), (6, 16));
+        assert_eq!(height, 4.0 * LINE_HEIGHT + 2.0 * TEXT_PADDING.1);
+    }
+
+    #[gpui_kit::test]
+    fn markdown_is_formatted_while_typing(cx: &mut TestAppContext) {
+        let (_folder, board, cx) = board(&[("x", 100.0, 100.0)], cx);
+        click(110.0, 110.0, cx);
+        cx.simulate_keystrokes("enter");
+        cx.simulate_input(" **bold** plain `code`");
+        let text = rich(&board, 1, cx);
+        assert_eq!(text.text, "x bold plain code");
+        let looks: Vec<_> = text
+            .spans
+            .iter()
+            .map(|s| (&text.text[s.start..s.end], s.style.bold, s.style.code))
+            .collect();
+        assert_eq!(looks, [("bold", true, false), ("code", false, true)]);
+        let value = |board: &Board, cx: &App| board.editor.read(cx).value().to_string();
+        assert_eq!(board.read_with(cx, value), "x bold plain code");
+
+        // Undo brings the markers back, and does not format them again.
+        cx.simulate_keystrokes("cmd-z");
+        assert_eq!(
+            rich(&board, 1, cx).text,
+            "x **bold** plain `code`".replace("**", "")
+        );
+        assert_eq!(rich(&board, 1, cx).spans.len(), 1);
+    }
+
+    #[gpui_kit::test]
+    fn the_minimap_moves_the_view(cx: &mut TestAppContext) {
+        let (_folder, board, cx) = board(&[("one", 100.0, 100.0), ("two", 4000.0, 3000.0)], cx);
+        let target = cx.update(|window, cx| {
+            let (place, map) = board.read(cx).map(window).unwrap();
+            let spot = map.to_screen(Rect::new(4050.0, 3016.0, 0.0, 0.0));
+            (place.x + spot.x, place.y + spot.y)
+        });
+        click(target.0, target.1, cx);
+        let (camera, items, selected) = board.read_with(cx, |board, _| {
+            let items = board.document.items.len();
+            (board.document.camera, items, board.selected)
+        });
+        assert_eq!((camera.zoom, items, selected), (1.0, 2, None));
+        let two = camera.to_screen(rect(&board, 2, cx));
+        assert!(two.x > 0.0 && two.right() < 1000.0 && two.y > 0.0 && two.bottom() < 700.0);
+    }
 }

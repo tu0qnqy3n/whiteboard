@@ -1,11 +1,15 @@
 //! Placement and viewport maths, in board coordinates (y grows downwards).
 
+use std::ops::RangeInclusive;
+
 use serde::{Deserialize, Serialize};
 
 /// Free space kept between two objects.
 pub const GAP: f32 = 16.0;
 pub const MIN_ZOOM: f32 = 0.1;
 pub const MAX_ZOOM: f32 = 4.0;
+/// How far a double tap enlarges a small object.
+const FOCUS_ZOOM: f32 = 2.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Rect {
@@ -86,6 +90,52 @@ impl Rect {
             && other.x < self.right() + gap
             && self.y < other.bottom() + gap
             && other.y < self.bottom() + gap
+    }
+}
+
+/// The sides of a rect that a resize moves. The other ones stay where they are.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Edges {
+    pub left: bool,
+    pub right: bool,
+    pub top: bool,
+    pub bottom: bool,
+}
+
+impl Edges {
+    /// Moves these sides by `shift`, down to the `min` size.
+    pub fn resize(self, rect: Rect, shift: (f32, f32), min: (f32, f32)) -> Rect {
+        let length = |length: f32, start: bool, end: bool, shift: f32, min: f32| match (start, end)
+        {
+            (true, _) => (length - shift).max(min),
+            (_, true) => (length + shift).max(min),
+            _ => length,
+        };
+        let w = length(rect.w, self.left, self.right, shift.0, min.0);
+        let h = length(rect.h, self.top, self.bottom, shift.1, min.1);
+        self.sized(rect, (w, h))
+    }
+
+    /// Like `resize`, but scales the rect. `caption` is the part of its height that stays.
+    pub fn scale(self, rect: Rect, shift: (f32, f32), min_width: f32, caption: f32) -> Rect {
+        let free = self.resize(rect, shift, (1.0, caption + 1.0));
+        let body = (rect.h - caption).max(1.0);
+        let (x, y) = (free.w / rect.w, (free.h - caption) / body);
+        // The side pulled farther wins. One that is not pulled has not changed.
+        let scale = if (x - 1.0).abs() >= (y - 1.0).abs() {
+            x
+        } else {
+            y
+        };
+        let scale = scale.max(min_width / rect.w);
+        self.sized(rect, (rect.w * scale, body * scale + caption))
+    }
+
+    /// Gives `rect` a new size, keeping the sides that are not moved.
+    pub fn sized(self, rect: Rect, (w, h): (f32, f32)) -> Rect {
+        let x = if self.left { rect.right() - w } else { rect.x };
+        let y = if self.top { rect.bottom() - h } else { rect.y };
+        Rect::new(x, y, w, h)
     }
 }
 
@@ -349,17 +399,32 @@ impl Camera {
 
     /// Centres all objects at 100%, zooming out only when they do not fit.
     pub fn fit(objects: &[Rect], viewport: (f32, f32), margin: f32) -> Self {
-        let Some(bounds) = objects.iter().copied().reduce(Rect::union) else {
-            return Self::default();
-        };
-        let zoom = ((viewport.0 - 2.0 * margin) / bounds.w)
-            .min((viewport.1 - 2.0 * margin) / bounds.h)
-            .clamp(MIN_ZOOM, 1.0);
-        let center = (bounds.x + bounds.w / 2.0, bounds.y + bounds.h / 2.0);
+        let bounds = objects.iter().copied().reduce(Rect::union);
+        let area = Rect::new(0.0, 0.0, viewport.0, viewport.1);
+        bounds.map_or_else(Self::default, |bounds| {
+            Self::framing(bounds, area, margin, MIN_ZOOM..=1.0)
+        })
+    }
+
+    /// Centres `rect` in `area` as large as it fits there, up to `FOCUS_ZOOM`.
+    pub fn focus(rect: Rect, area: Rect, margin: f32) -> Self {
+        Self::framing(rect, area, margin, MIN_ZOOM..=FOCUS_ZOOM)
+    }
+
+    /// Shows all of `content` in a small map of this size, however far it spreads.
+    pub fn overview(content: Rect, size: (f32, f32), margin: f32) -> Self {
+        let area = Rect::new(0.0, 0.0, size.0, size.1);
+        Self::framing(content, area, margin, 0.0..=1.0)
+    }
+
+    fn framing(rect: Rect, area: Rect, margin: f32, zooms: RangeInclusive<f32>) -> Self {
+        let zoom = ((area.w - 2.0 * margin) / rect.w)
+            .min((area.h - 2.0 * margin) / rect.h)
+            .clamp(*zooms.start(), *zooms.end());
         Self {
             pan: (
-                viewport.0 / 2.0 - center.0 * zoom,
-                viewport.1 / 2.0 - center.1 * zoom,
+                area.x + area.w / 2.0 - (rect.x + rect.w / 2.0) * zoom,
+                area.y + area.h / 2.0 - (rect.y + rect.h / 2.0) * zoom,
             ),
             zoom,
         }
@@ -384,6 +449,78 @@ mod tests {
     use super::*;
 
     const SIZE: (f32, f32) = (100.0, 50.0);
+
+    #[test]
+    fn resizing_keeps_the_other_sides() {
+        let rect = Rect::new(10.0, 20.0, 100.0, 50.0);
+        let (left, right) = (true, true);
+        let edges = |left, right, top, bottom| Edges {
+            left,
+            right,
+            top,
+            bottom,
+        };
+        for (edges, shift, expected) in [
+            (
+                edges(false, right, false, false),
+                (30.0, 9.0),
+                Rect::new(10.0, 20.0, 130.0, 50.0),
+            ),
+            (
+                edges(left, false, true, false),
+                (30.0, -10.0),
+                Rect::new(40.0, 10.0, 70.0, 60.0),
+            ),
+            (
+                edges(left, false, false, false),
+                (500.0, 0.0),
+                Rect::new(70.0, 20.0, 40.0, 50.0),
+            ),
+        ] {
+            assert_eq!(edges.resize(rect, shift, (40.0, 30.0)), expected);
+        }
+        // The caption of 10 keeps its height while the picture of 100 x 40 is scaled.
+        for (edges, shift, expected) in [
+            (
+                edges(false, right, false, true),
+                (100.0, 0.0),
+                Rect::new(10.0, 20.0, 200.0, 90.0),
+            ),
+            (
+                edges(false, false, true, false),
+                (0.0, 20.0),
+                Rect::new(10.0, 40.0, 50.0, 30.0),
+            ),
+            (
+                edges(false, right, false, false),
+                (-500.0, 0.0),
+                Rect::new(10.0, 20.0, 40.0, 26.0),
+            ),
+        ] {
+            assert_eq!(edges.scale(rect, shift, 40.0, 10.0), expected);
+        }
+    }
+
+    #[test]
+    fn focus_enlarges_and_centres() {
+        let area = Rect::new(0.0, 28.0, 800.0, 572.0);
+        let small = Camera::focus(Rect::new(100.0, 100.0, 50.0, 20.0), area, 40.0);
+        assert_eq!(small.zoom, FOCUS_ZOOM);
+        let shown = small.to_screen(Rect::new(125.0, 110.0, 0.0, 0.0));
+        assert_eq!((shown.x, shown.y), (400.0, 314.0));
+        let large = Rect::new(0.0, 0.0, 1440.0, 100.0);
+        assert_eq!(Camera::focus(large, area, 40.0).zoom, 0.5);
+    }
+
+    #[test]
+    fn overview_shows_everything() {
+        let content = Rect::new(-50_000.0, 0.0, 100_000.0, 300.0);
+        let map = Camera::overview(content, (160.0, 110.0), 6.0);
+        assert!(Rect::new(0.0, 0.0, 160.0, 110.0).contains(&map.to_screen(content)));
+        // Clicking the map leads back to the same point.
+        let point = map.to_board((80.0, 55.0));
+        assert!(point.0.abs() < 1.0 && (point.1 - 150.0).abs() < 1.0);
+    }
 
     #[test]
     fn center_placement() {

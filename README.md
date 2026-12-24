@@ -39,6 +39,7 @@ To add things from the right-click menu of other apps, use **Services → Add to
 | `⌘A` | Select all objects |
 | `⌫` | Delete the selected objects |
 | `⌘Z` / `⇧⌘Z` | Undo / redo |
+| `⌘G` / `⇧⌘G` | Group / ungroup the selected objects |
 | `⇧⌘A` | Arrange all objects to fit |
 | `⌘0` | Show all objects |
 | `⌘+` / `⌘-` | Zoom in / out |
@@ -56,15 +57,35 @@ To add things from the right-click menu of other apps, use **Services → Add to
 | `⌘Return` | Finish and keep the text selected |
 | `Esc` | Finish and clear the selection |
 
+Markdown is formatted as soon as you type its closing marker. `⌘Z` brings the markers back.
+
+| Markdown | Result |
+| --- | --- |
+| `**text**` | Bold |
+| `__text__` | Italic |
+| `~~text~~` | Strikethrough |
+| `` `text` `` | Code |
+| ```` ```text``` ```` | Code, over several lines |
+| `[text](address)` | Link |
+
+Start a line with `- ` or `* ` for a bullet list, or `1. ` for a numbered one. `Return` adds the next item, and `Return` on an empty item ends the list.
+
+To change the style, list or capitals of a part of the text, highlight it and force click it.
+
 ### Mouse and trackpad
 
 | Gesture | Action |
 | --- | --- |
-| Drag an object | Move it, or the whole group if it is one of several selected objects |
-| Drag from an empty spot | Select the objects the rectangle touches |
+| Drag an object | Move it, with its group and any other selected objects |
+| Drag a side or corner of the selected object | Resize it. Text wraps to the new width |
+| Double-click a side or corner of a text | Let it have the size it needs again |
+| Click or drag on the minimap | Go to that part of the board |
+| `⇧`-click or `⌘`-click an object | Add it to the selected objects, or take it out |
+| Drag from an empty spot | Select the objects the rectangle touches. Hold `⇧` or `⌘` to keep those already selected |
 | Double-click an empty spot | Write a new text |
-| Double-click an object | Edit a text, or preview a file |
+| Double-click an object | Edit a text, or preview a file, also inside a group |
+| `⌘`-click a link | Open it |
 | Right-click | Open the menu for the object or the board |
 | Two-finger scroll | Move around the board |
 | Pinch, or `⌘` and scroll | Zoom |
-| Two-finger double tap | Arrange all objects to fit (needs **System Settings → Trackpad → Smart zoom**) |
+| Two-finger double tap | Zoom in on the object under the pointer, or show all objects if it is already enlarged (needs **System Settings → Trackpad → Smart zoom**) |

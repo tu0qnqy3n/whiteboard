@@ -89,6 +89,8 @@ pub enum Event {
     FitAll,
     /// Pack the objects together and show them all.
     Arrange,
+    /// A two-finger double tap, at a point measured from the window's top left corner.
+    DoubleTap((f32, f32)),
     ToggleWindow,
     ShowWindow,
     TogglePin,
@@ -323,6 +325,8 @@ fn style(attributes: &NSDictionary<NSString, AnyObject>) -> Style {
             color: color(NSForegroundColorAttributeName).filter(|color| *color != 0),
             background: color(NSBackgroundColorAttributeName),
             link: link.map(|link| link.to_string()),
+            code: false,
+            closed: false,
         }
     }
 }
@@ -332,6 +336,7 @@ fn rtf(text: &RichText) -> Option<Retained<NSData>> {
     let utf16 = |at: usize| text.text[..at].encode_utf16().count();
     let manager = NSFontManager::sharedFontManager(MainThreadMarker::new()?);
     let font = NSFont::fontWithName_size(&NSString::from_str("Helvetica"), 12.0)?;
+    let code_font = NSFont::fontWithName_size(&NSString::from_str("Menlo"), 12.0);
     let all = NSRange::new(0, document.length());
     // SAFETY: every attribute gets the type AppKit documents for it, inside the text.
     unsafe {
@@ -341,7 +346,8 @@ fn rtf(text: &RichText) -> Option<Retained<NSData>> {
             let range = NSRange::new(start, end - start);
             let add = |key, value: &AnyObject| document.addAttribute_value_range(key, value, range);
             let style = &span.style;
-            let mut font = font.clone();
+            let code_font = code_font.as_ref().filter(|_| style.code);
+            let mut font = code_font.unwrap_or(&font).clone();
             for (wanted, font_trait) in [
                 (style.bold, NSFontTraitMask::BoldFontMask),
                 (style.italic, NSFontTraitMask::ItalicFontMask),
@@ -535,6 +541,14 @@ extern "C-unwind" fn dragging(_: &NSWindow, _: Sel, _: &AnyObject) -> NSDragOper
     NSDragOperation::Copy
 }
 
+/// Turns a point of AppKit, whose y grows upwards, into one of the board's window.
+fn from_top_left(window: &NSWindow, point: NSPoint) -> (f32, f32) {
+    let height = window
+        .contentView()
+        .map_or(0.0, |view| view.frame().size.height);
+    (point.x as f32, (height - point.y) as f32)
+}
+
 extern "C-unwind" fn dragging_ended(_: &NSWindow, _: Sel, _: *mut AnyObject) {}
 
 extern "C-unwind" fn perform_drop(window: &NSWindow, _: Sel, info: &AnyObject) -> Bool {
@@ -545,10 +559,7 @@ extern "C-unwind" fn perform_drop(window: &NSWindow, _: Sel, info: &AnyObject) -
             msg_send![info, draggingLocation],
         )
     };
-    let height = window
-        .contentView()
-        .map_or(0.0, |view| view.frame().size.height);
-    let position = (location.x as f32, (height - location.y) as f32);
+    let position = from_top_left(window, location);
 
     if file_paths(&pasteboard).is_empty() && receive_promises(&pasteboard, position) {
         return Bool::YES;
@@ -625,7 +636,14 @@ fn unique() -> u64 {
 
 fn watch_double_tap() {
     let handler = RcBlock::new(|event: NonNull<NSEvent>| {
-        send(Event::Arrange);
+        // SAFETY: AppKit passes a valid event, on the main thread.
+        let tapped = unsafe { event.as_ref() };
+        if let Some(window) = MainThreadMarker::new().and_then(|mtm| tapped.window(mtm)) {
+            send(Event::DoubleTap(from_top_left(
+                &window,
+                tapped.locationInWindow(),
+            )));
+        }
         event.as_ptr()
     });
     // SAFETY: the block returns the event it was given.
