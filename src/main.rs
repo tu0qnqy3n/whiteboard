@@ -1,6 +1,7 @@
 //! Whiteboard: an always-on-top infinite board for text, images, videos and files.
 
 mod board;
+mod dictation_key;
 mod geometry;
 mod groups;
 mod history;
@@ -41,18 +42,45 @@ fn data_dir() -> Result<PathBuf> {
     Ok(home.join("Library/Application Support/Whiteboard"))
 }
 
-fn register_shortcut() -> Result<GlobalHotKeyManager> {
-    let manager = GlobalHotKeyManager::new()?;
-    manager.register(HotKey::new(
-        Some(Modifiers::CONTROL | Modifiers::META),
-        Code::KeyV,
-    ))?;
+/// Dropping the manager unregisters the shortcuts.
+fn shortcuts() -> Result<GlobalHotKeyManager> {
     GlobalHotKeyEvent::set_event_handler(Some(|event: GlobalHotKeyEvent| {
         if event.state() == HotKeyState::Pressed {
-            native::send(Event::SendClipboard);
+            native::send(if event.id() == toggle_shortcut().id() {
+                Event::ToggleWindow
+            } else {
+                Event::SendClipboard
+            });
         }
     }));
-    Ok(manager)
+    Ok(GlobalHotKeyManager::new()?)
+}
+
+fn clipboard_shortcut() -> HotKey {
+    HotKey::new(Some(Modifiers::CONTROL | Modifiers::META), Code::KeyV)
+}
+
+/// What the F5 key types once [`dictation_key::remap`] changed it.
+fn toggle_shortcut() -> HotKey {
+    HotKey::new(None, Code::F18)
+}
+
+/// The key goes back to Dictation when the app quits.
+fn use_dictation_key(shortcuts: &GlobalHotKeyManager, cx: &App) -> Result<()> {
+    shortcuts.register(toggle_shortcut())?;
+    // A test run must not change the keyboard, nor change it back under the real app.
+    if std::env::var_os("WHITEBOARD_DIR").is_some() {
+        return Ok(());
+    }
+    dictation_key::remap()?;
+    cx.on_app_quit(|_| {
+        if let Err(error) = dictation_key::restore() {
+            eprintln!("whiteboard: cannot restore the Dictation key: {error:#}");
+        }
+        async {}
+    })
+    .detach();
+    Ok(())
 }
 
 fn window_options(document: &Document, cx: &App) -> WindowOptions {
@@ -93,24 +121,35 @@ fn start(cx: &mut App) -> Result<()> {
     // Created before the window, so a Services request that launched the app is not lost.
     let mut events = native::events();
     let target = native::install_target(settings)?;
-    let shortcut = register_shortcut();
+    let mut problems = Vec::new();
+    let shortcuts = shortcuts()
+        .inspect_err(|error| problems.push(format!("Shortcuts are not available: {error:#}")))
+        .ok();
+    if let Some(shortcuts) = &shortcuts {
+        if let Err(error) = shortcuts.register(clipboard_shortcut()) {
+            problems.push(format!("The ⌃⌘V shortcut is not available: {error:#}"));
+        }
+        if let Err(error) = use_dictation_key(shortcuts, cx) {
+            problems.push(format!("The F5 key is not available: {error:#}"));
+        }
+    }
 
     let options = window_options(&document, cx);
     let window = gpui_kit::open_window(options, cx, move |window, cx| {
         let on_settings = move |settings| target.update_settings(settings);
         let board = cx.new(|cx| Board::new(store, document, on_settings, window, cx));
         board.update(cx, |board, cx| {
-            if let Err(error) = &shortcut {
-                board.show_notice(format!("The ⌃⌘V shortcut is not available: {error:#}"), cx);
-            }
             if let Err(error) =
                 native::ns_window(window).and_then(|w| native::set_up_window(&w, settings))
             {
-                board.show_notice(format!("{error:#}"), cx);
+                problems.push(format!("{error:#}"));
+            }
+            if !problems.is_empty() {
+                board.show_notice(problems.join("\n"), cx);
             }
         });
-        // Dropping the manager would unregister the shortcut.
-        std::mem::forget(shortcut);
+        // Dropping the manager would unregister the shortcuts.
+        std::mem::forget(shortcuts);
         board
     });
     cx.spawn(async move |cx| {

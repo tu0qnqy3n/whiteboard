@@ -1,6 +1,6 @@
 [package]
 name = "whiteboard"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "An always-on-top infinite board for text, images, videos and files"
 publish = false
